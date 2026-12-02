@@ -2425,7 +2425,6 @@ def compile_mega_moe_stage1(
         _emit_kw["a_dma_uniform"] = True
     if dict(fused_combine).get("tok_wait") and _s2.get("g2_scale_stage", 0):
         _emit_kw["scale_close_sync"] = True
-    # post_norm_eps: GEMM2 rows leave unweighted; the Combine norms each route, then weighs it.
     if dict(fused_combine).get("post_norm_eps") is not None:
         _emit_kw["unit_weights"] = True
     _emit_stage2_body, _s2c = make_stage2_body_emitter(**_emit_kw, publish=True)
@@ -2466,9 +2465,7 @@ def compile_mega_moe_stage1(
     C_TOK_WAIT = bool(_c.get("tok_wait", False))
     # route_i8: the rows hold offset int8 (u8 = q + 128) instead of E4M3.
     C_ROUTE_I8 = bool(_c.get("route_i8", False))
-    # post_norm_eps: out = sum_k w_k * rms_norm(g * y_k) over the unweighted rows y_k, with the token's route
-    # weights w at addr_in_wts and the f32 [model_dim] gain g at c_norm_gain. A first pass over the token's rows
-    # sums each route's squares; the accumulate pass applies the coefficients.
+    # post_norm_eps: out = sum_k w_k * rms_norm(g * y_k); GEMM2 rows y_k arrive unweighted.
     C_NORM_EPS = _c.get("post_norm_eps")
     C_NORM = C_NORM_EPS is not None
 
@@ -2550,13 +2547,12 @@ def compile_mega_moe_stage1(
         return m0 + (r - dn * gm), dn
 
     def _c_decode(c_word, c_sc_raw, c_lane, c_valid_k):
-        # One i32 of a route row as 4 f32 values (0 for an invalid slot); every lane must run it (ds_bpermute).
+        # Every lane must run it (ds_bpermute).
         sc_b = fx.Int32(ds_bpermute(T.i32, (c_lane & fx.Int32(~7)) * fx.Int32(4), c_sc_raw))
         sc_b = c_valid_k.select(sc_b, fx.Int32(0))
         c_word = c_valid_k.select(fx.Int32(c_word), fx.Int32(0))
         c_sc = (sc_b << fx.Int32(23)).bitcast(fx.Float32)
         if const_expr(C_ROUTE_I8):
-            # The offset as one scalar product, subtracted value by value (see _c_accum_step).
             c_off = fx.Float32(128.0) * c_sc
             return Vec.from_elements(
                 [((c_word >> fx.Int32(8 * b)) & fx.Int32(0xFF)).to(fx.Float32) * c_sc - c_off
@@ -2569,7 +2565,7 @@ def compile_mega_moe_stage1(
         return Vec(buffer_load(c_gain_rsrc, c_ec * fx.Int32(4), vec_width=4, dtype=T.f32))
 
     def _c_norm_coefs(c_tok, c_lane, c_rsrcs, c_srsrcs, c_valid, c_gain_rsrc, c_wts_addr):
-        # w_k * rsqrt(mean((g * y_k)^2) + eps) per route slot k; 0 for an invalid slot, whose weight may be NaN.
+        # 0 for an invalid slot, whose weight may be NaN.
         sumsq = [fx.Float32(0.0) for _ in range(C_TOPK)]
         for j in range_constexpr(C_N_I32 // 64):
             c_ec = c_lane + fx.Int32(j * 64)

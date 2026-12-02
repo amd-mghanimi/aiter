@@ -1863,14 +1863,8 @@ def _tune_a4w4_large(
 
 
 def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
-    """A4W4 EP8 Muse Spark large-input kernel (32 experts per rank, 4096 x 4096, top-8).
-
-    The V4-Pro large-input knob set (_tune_v4_pro_large): xcd_n needs 8..15 GEMM1 n-tiles and GEMM2 n-blocks
-    (Muse has 16 of each), and the fold / A-scale LDS knobs are measured at V4.1-Flash's dims only. route_i8
-    (offset int8 combine rows) comes with the base tune: Muse's per-route RMS norm amplifies the transport
-    error of small routes, which int8 halves. Without the per-token combine wait every launch ends with every
-    rank, so the runtime shares the staged route's payload arena.
-    """
+    """A4W4 EP8 Muse Spark: V4-Pro's large-input knobs without the per-token combine wait.
+    xcd_n stays off: it needs 8..15 GEMM1 n-tiles and GEMM2 n-blocks, and Muse has 16 of each."""
     config = _tune_v4_pro_large(config, bucket)
     return replace(
         config, fused_stage2=replace(config.fused_stage2, comb_tok_wait=False)

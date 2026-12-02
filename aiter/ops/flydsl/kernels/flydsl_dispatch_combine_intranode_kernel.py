@@ -969,7 +969,6 @@ def make_combine_kernel(
             hdim_per_warp = (n_elems + warps_per_tok - 1) // warps_per_tok
         s3_total_work = cur_rank_num_token * warps_per_tok
 
-        # Transport elements per i32 word: blockwise fp8 packs 4, bf16 packs 2.
         elems_per_i32 = 4 if blockwise_fp8_transport else 2
         if const_expr(post_route_norm):
             rsrc_gain = create_buffer_resource_from_addr(addr_norm_gain)

@@ -64,12 +64,9 @@ class MegaMoEV2:
         large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False,
         post_route_norm: tuple[torch.Tensor, float] | None = None):
     # fmt: on
-        """``post_route_norm=(gain, eps)``: RMS-normalize each route's output
-        with the f32 ``[model_dim]`` gain before the router weight, so forward()
-        returns ``sum_k w_k * rms_norm(gain * y_k)`` (Muse Spark's post-expert
-        norm). Routes travel unweighted and combine applies norm and weight;
-        staged and large-input routes (no small-input route is built).
-        ``post_route_norm_gain`` may be rebound per layer."""
+        """``post_route_norm=(gain, eps)``: forward() returns ``sum_k w_k * rms_norm(gain * y_k)``
+        for the f32 ``[model_dim]`` gain, which may be rebound per layer through
+        ``post_route_norm_gain``. No small-input route is built with it."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         if experts % world_size != 0:
@@ -128,7 +125,6 @@ class MegaMoEV2:
                 raise ValueError("post_route_norm eps must be positive")
             self.post_route_norm_gain = gain
             self._checked_norm_gain()
-            # The staged route dispatches unit weights; its combine weighs the normed routes.
             self._unit_wts = torch.ones(
                 self.mtpr, self.topk, dtype=torch.float32, device=self.dev
             )
@@ -187,8 +183,7 @@ class MegaMoEV2:
             max_total_recv_tokens=self.world_size)
         # fmt: on
         if post_route_norm is not None:
-            # The norm pass adds a latency-bound read of every route row; a
-            # one-block-per-CU grid hides it (2.5x faster than the default).
+            # The norm's extra read of every route row is latency-bound; one block per CU hides it.
             self.comb_cfg.combine_block_num = torch.cuda.get_device_properties(
                 self.dev
             ).multi_processor_count
