@@ -23,6 +23,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     FUSED_TOKEN_BUCKETS,
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
+    LARGE_M_ONLY_LAYOUTS,
     MAX_MTPR_CLASS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
@@ -33,6 +34,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     build_mega_moe_bundle_plan,
     fused_layout_supported,
     large_m_buckets,
+    large_m_runtime_knobs,
     nearest_token_bucket,
     select_fused_config,
     small_m_cu_supported,
@@ -72,6 +74,22 @@ V41_FLASH_EP8_SHAPE = {
     "experts_per_rank": 48,
     "model_dim": 5120,
     "inter_dim": 2304,
+}
+# EP8 Muse Spark: 32 experts a rank, top-8, unclamped SwiGLU; A4W4 and the large-input kernel only.
+MUSE_SPARK = dict(
+    V4_PRO,
+    model_dim=4096,
+    inter_dim=4096,
+    experts=256,
+    topk=8,
+    quant="a4w4",
+    swiglu_limit=0.0,
+)
+MUSE_SPARK_SHAPE = {
+    "world_size": 8,
+    "experts_per_rank": 32,
+    "model_dim": 4096,
+    "inter_dim": 4096,
 }
 MTPRS = tuple(b for b in TOKEN_BUCKETS if b >= 16)
 
@@ -113,6 +131,64 @@ def test_fused_layout_gate():
     assert not fused_layout_supported(**V4_PRO, act="situv2")
     assert not fused_layout_supported(**V4_PRO, fanout_masks=(3,) * 8)
     assert small_m_cu_supported(256) and not small_m_cu_supported(128)
+
+
+def test_muse_spark_fused_gate():
+    assert fused_layout_supported(**MUSE_SPARK)
+    for field, value in (("quant", "a8w4"), ("swiglu_limit", 10.0), ("topk", 6)):
+        assert not fused_layout_supported(**{**MUSE_SPARK, field: value}), field
+    layout = (8, 4096, 4096, 256, 8)
+    assert layout in LARGE_M_ONLY_LAYOUTS
+
+
+@pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
+def test_muse_spark_large_m_tune(mtpr):
+    configs = [
+        select_fused_config(b, mtpr, quant="a4w4", **MUSE_SPARK_SHAPE)
+        for b in large_m_buckets(mtpr)
+    ]
+    assert len({large_m_runtime_knobs(c) for c in configs}) == 1
+    for config in configs:
+        k1, k2 = config.fused_stage1, config.fused_stage2
+        assert k2.route_i8 and not k2.comb_tok_wait
+        # xcd_n needs 8..15 GEMM1 n-tiles / GEMM2 n-blocks; 4096 x 4096 gives 16.
+        assert not k1.xcd_n and not k2.xcd_n
+
+
+def test_muse_spark_large_m_specs():
+    """Muse's buffers stay inside 32-bit offsets at top-8, and only a post-route norm
+    instance's Combine spec (its compile key) carries the norm."""
+    from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
+        LargeMRuntime,
+        large_m_kernel_specs,
+    )
+
+    for mtpr in LARGE_M_MTPRS:
+        config = select_fused_config(mtpr, mtpr, quant="a4w4", **MUSE_SPARK_SHAPE)
+        num_valid_max, _, _, _ = LargeMRuntime.payload_capacity(
+            world_size=8,
+            model_dim=4096,
+            inter_dim=4096,
+            experts=256,
+            topk=8,
+            max_tok_per_rank=mtpr,
+            a_dtype="fp4",
+        )
+        kw = {
+            "model_dim": 4096,
+            "inter_dim": 4096,
+            "topk": 8,
+            "npes": 8,
+            "mtpr": mtpr,
+            "experts_per_rank": 32,
+            "num_valid_max": num_valid_max,
+        }
+        s2_spec, c_spec = large_m_kernel_specs(config, **kw)
+        assert dict(s2_spec)["comb_inp_nbytes"] < 1 << 31, mtpr
+        assert "post_norm_eps" not in dict(c_spec)
+        s2_norm, c_norm = large_m_kernel_specs(config, **kw, post_norm_eps=1e-6)
+        assert s2_norm == s2_spec
+        assert dict(c_norm)["post_norm_eps"] == 1e-6
 
 
 def test_small_m_capacities_pruned_to_reachable():
