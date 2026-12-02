@@ -460,6 +460,8 @@ def make_combine_kernel(
         raise ValueError("post_route_norm requires skip_stage1=True without zero_copy")
     if post_route_norm and data_type != torch.bfloat16:
         raise ValueError("post_route_norm requires external bf16")
+    if post_route_norm and fp8_direct_cast:
+        raise ValueError("post_route_norm excludes fp8_direct_cast")
     # Contract (op-layer _check_config): fp8_direct_cast => data_type==bf16 and
     # not enable_std_moe. skip_stage1 and zero_copy are independent switches.
     if blockwise_fp8_transport and (not skip_stage1 or data_type != torch.bfloat16):
@@ -980,35 +982,49 @@ def make_combine_kernel(
                 )
             )
 
-        def _block_scale(rsrc, ec, vld):
-            raw = _maybe_load(
-                rsrc, ec // 8, vld, vec_width=1, dtype=T.i8, cache_modifier=_SLC_CACHE
-            )
-            return (fx.Uint8(raw).to(fx.Uint32).bitcast(fx.Int32) << 23).bitcast(
-                fx.Float32
-            )
-
         def _route_coefs(tok_id, expert_rsrcs, expert_scale_rsrcs, expert_vlds):
-            """w_k * rsqrt(mean((g * y_k)^2) + eps) for each route slot k."""
+            """w_k * rsqrt(mean((g * y_k)^2) + eps) for each route slot k (0 for
+            a masked slot, whatever its weight)."""
             sumsq = [_zero_accum() for _ in range(experts_per_token)]
             for j in range_constexpr(n_elems // 64):
                 ec = lane + j * 64
                 g = _gain(ec)
+                # Cached reads: the accumulate pass rereads these rows from L2.
+                words = []
+                scale_raws = []
                 for k_slot in range_constexpr(experts_per_token):
-                    v = _to_accum(
+                    words.append(
                         _maybe_load(
                             expert_rsrcs[k_slot],
                             ec,
                             expert_vlds[k_slot],
                             vec_width=1,
                             dtype=T.i32,
-                            cache_modifier=_SLC_CACHE,
                         )
                     )
                     if const_expr(blockwise_fp8_transport):
-                        v = v * _block_scale(
-                            expert_scale_rsrcs[k_slot], ec, expert_vlds[k_slot]
+                        sc_i32 = fx.Int32(0)
+                        if (lane & 7) == 0:
+                            sc_raw = _maybe_load(
+                                expert_scale_rsrcs[k_slot],
+                                ec // 8,
+                                expert_vlds[k_slot],
+                                vec_width=1,
+                                dtype=T.i8,
+                            )
+                            sc_i32 = fx.Uint8(sc_raw).to(fx.Uint32).bitcast(fx.Int32)
+                        scale_raws.append(sc_i32)
+                for k_slot in range_constexpr(experts_per_token):
+                    v = _to_accum(words[k_slot])
+                    if const_expr(blockwise_fp8_transport):
+                        sc_i32 = fx.Int32(
+                            ds_bpermute(
+                                T.i32,
+                                (lane & fx.Int32(~7)) * fx.Int32(4),
+                                scale_raws[k_slot],
+                            )
                         )
+                        v = v * (sc_i32 << 23).bitcast(fx.Float32)
                     z = v * g
                     sumsq[k_slot] = sumsq[k_slot] + z * z
             coefs = []
@@ -1024,13 +1040,12 @@ def make_combine_kernel(
                     vec_width=1,
                     dtype=T.f32,
                 )
-                coefs.append(
-                    fx.Float32(w)
-                    * fmath.rsqrt(
-                        s * fx.Float32(1.0 / (n_elems * elems_per_i32))
-                        + fx.Float32(post_route_norm_eps)
-                    )
+                coef = fx.Float32(w) * fmath.rsqrt(
+                    s * fx.Float32(1.0 / (n_elems * elems_per_i32))
+                    + fx.Float32(post_route_norm_eps)
                 )
+                # A masked slot's weight may be NaN / Inf: 0 * NaN would poison the token.
+                coefs.append(expert_vlds[k_slot].select(coef, fx.Float32(0.0)))
             return coefs
 
         for s3_work_idx in range(global_warp_id, s3_total_work, global_warp_num):

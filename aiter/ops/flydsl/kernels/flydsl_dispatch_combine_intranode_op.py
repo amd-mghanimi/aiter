@@ -1669,7 +1669,9 @@ class FlyDSLDispatchCombineIntraNodeOp:
     def _check_post_route_norm(self, route_wts, norm_gain, skip_stage1, cur_tok):
         cfg = self.cfg
         if not skip_stage1 or cfg.zero_copy:
-            raise ValueError("post_route_norm needs combine_no_stage1 without zero_copy")
+            raise ValueError(
+                "post_route_norm needs combine_no_stage1 without zero_copy"
+            )
         if cfg.combine_dtype != torch.bfloat16:
             raise ValueError("post_route_norm needs combine_dtype=torch.bfloat16")
         rows = self._resolve_cur_tok(cur_tok, "combine_no_stage1()")
@@ -1681,7 +1683,11 @@ class FlyDSLDispatchCombineIntraNodeOp:
             self._check_tensor_device(name, t)
             if t.dtype != torch.float32 or not t.is_contiguous():
                 raise ValueError(f"post_route_norm {name} must be contiguous float32")
-            if t.dim() != len(shape) or t.shape[0] < shape[0] or t.shape[1:] != shape[1:]:
+            if (
+                t.dim() != len(shape)
+                or t.shape[0] < shape[0]
+                or t.shape[1:] != shape[1:]
+            ):
                 raise ValueError(
                     f"post_route_norm {name} shape {tuple(t.shape)} does not cover {shape}"
                 )
