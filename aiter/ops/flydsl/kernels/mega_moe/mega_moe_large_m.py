@@ -2580,14 +2580,14 @@ def compile_mega_moe_stage1(
             for c_k in range_constexpr(C_TOPK):
                 z = _c_decode(words[c_k], sc_raw[c_k], c_lane, c_valid[c_k]) * g
                 zz = z * z
-                sumsq[c_k] = sumsq[c_k] + ((fx.Float32(zz[0]) + fx.Float32(zz[1])) + (fx.Float32(zz[2]) + fx.Float32(zz[3])))
+                sumsq[c_k] = sumsq[c_k] + ((zz[0] + zz[1]) + (zz[2] + zz[3]))
         coefs = []
         for c_k in range_constexpr(C_TOPK):
             s = sumsq[c_k]
             for sh in range_constexpr(6):
                 s = s + s.shuffle_xor(32 >> sh, 64)
             w = load_at(AddrBuffer(c_wts_addr), c_tok * fx.Int32(C_TOPK) + fx.Int32(c_k), fx.Float32, 1)
-            coef = fx.Float32(w) * fmath.rsqrt(s * fx.Float32(1.0 / model_dim) + fx.Float32(C_NORM_EPS))
+            coef = w * fmath.rsqrt(s * fx.Float32(1.0 / model_dim) + fx.Float32(C_NORM_EPS))
             coefs.append(c_valid[c_k].select(coef, fx.Float32(0.0)))
         return coefs
 
