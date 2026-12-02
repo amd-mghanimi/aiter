@@ -3860,7 +3860,8 @@ class LargeMRuntime:
         ) or max_tok_per_rank not in LARGE_M_MTPRS:
             raise ValueError(
                 "the large-input path requires a fused layout on gfx950 (EP8 DeepSeek-V4-Pro or EP4 / EP2 / EP8 "
-                f"DeepSeek-V4.1-Flash, swiglu_limit=10) and a max_tok_per_rank in {LARGE_M_MTPRS}"
+                "DeepSeek-V4.1-Flash with swiglu_limit=10, or EP8 Muse Spark A4W4 with swiglu_limit=0) and a "
+                f"max_tok_per_rank in {LARGE_M_MTPRS}"
             )
         self.rank = int(rank)
         self.world_size = int(world_size)

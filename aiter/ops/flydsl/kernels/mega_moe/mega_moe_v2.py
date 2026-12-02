@@ -25,6 +25,7 @@ from .mega_moe_config import (
     DEFAULT_SMALL_M_MTPRS,
     INDEXED_PAYLOAD_MIN_MTPR,
     LARGE_M_MTPRS,
+    LARGE_M_ONLY_LAYOUTS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
@@ -129,6 +130,7 @@ class MegaMoEV2:
             )
         if small_m_mtprs is None:
             small_m_mtprs = DEFAULT_SMALL_M_MTPRS if routed else ()
+        layout = (self.world_size, self.model_dim, self.inter_dim, self.experts, self.topk)
         fused = fused_layout_supported(
             arch=get_gfx_runtime(),
             world_size=self.world_size,
@@ -151,7 +153,9 @@ class MegaMoEV2:
             inter_dim=self.inter_dim,
             world_size=self.world_size,
             small_m_mtprs=(
-                tuple(small_m_mtprs) if fused and small_m_cu_supported(num_cu) else ()
+                tuple(small_m_mtprs)
+                if fused and small_m_cu_supported(num_cu) and layout not in LARGE_M_ONLY_LAYOUTS
+                else ()
             ),
             large_m=(
                 fused

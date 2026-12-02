@@ -59,8 +59,11 @@ V41_FLASH_EP2_LAYOUT = (2, 192, 5120, 2304)
 V41_FLASH_EP8_LAYOUT = (8, 48, 5120, 2304)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
+# EP8 Muse Spark: 256 experts, top-8, unclamped SwiGLU, MXFP4 activations and weights.
+MUSE_SPARK_EP8_LAYOUT = (8, 32, 4096, 4096)
+MUSE_SPARK_FUSED_LAYOUT = (8, 4096, 4096, 256, 8)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro and EP4 / EP2 / EP8 DeepSeek-V4.1-Flash.
+# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash and EP8 Muse Spark (large-input A4W4 only).
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
@@ -72,8 +75,15 @@ FUSED_LAYOUTS = frozenset(
                 V41_FLASH_EP8_LAYOUT,
             )
         ),
+        MUSE_SPARK_FUSED_LAYOUT,
     }
 )
+# The swiglu_limit a fused layout is tuned and tested with (others: 10.0).
+FUSED_SWIGLU_LIMITS = {MUSE_SPARK_FUSED_LAYOUT: 0.0}
+# Layouts the fused kernels serve with A4W4 only.
+FUSED_A4W4_ONLY_LAYOUTS = frozenset({MUSE_SPARK_FUSED_LAYOUT})
+# Layouts only the large-input kernel serves; their small inputs take the staged route.
+LARGE_M_ONLY_LAYOUTS = frozenset({MUSE_SPARK_FUSED_LAYOUT})
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
 FUSED_QUANTS = ("a8w4", "a4w4")
@@ -467,14 +477,17 @@ def fused_layout_supported(
 ) -> bool:
     """Whether the fused kernels support this layout: one of FUSED_LAYOUTS, a FUSED_QUANTS quant on gfx950.
 
-    The small-input kernel serves every such layout up to SMALL_M_MAX_MTPR rows a
-    rank on 256-CU parts, the large-input kernel the capacities in LARGE_M_MTPRS.
+    The small-input kernel serves every such layout but LARGE_M_ONLY_LAYOUTS up to
+    SMALL_M_MAX_MTPR rows a rank on 256-CU parts, the large-input kernel the
+    capacities in LARGE_M_MTPRS.
     """
+    layout = (world_size, model_dim, inter_dim, experts, topk)
     return (
         arch.split(":", 1)[0] == "gfx950"
-        and (world_size, model_dim, inter_dim, experts, topk) in FUSED_LAYOUTS
+        and layout in FUSED_LAYOUTS
         and quant in FUSED_QUANTS
-        and swiglu_limit == 10.0
+        and (quant == "a4w4" or layout not in FUSED_A4W4_ONLY_LAYOUTS)
+        and swiglu_limit == FUSED_SWIGLU_LIMITS.get(layout, 10.0)
         and act == "silu"
         and not fanout_masks
     )
@@ -1844,7 +1857,24 @@ def _tune_a4w4_large(
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket)
+    if layout == MUSE_SPARK_EP8_LAYOUT:
+        return _tune_muse_spark_large(config, bucket)
     return config
+
+
+def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """A4W4 EP8 Muse Spark large-input kernel (32 experts per rank, 4096 x 4096, top-8).
+
+    The V4-Pro large-input knob set (_tune_v4_pro_large): xcd_n needs 8..15 GEMM1 n-tiles and GEMM2 n-blocks
+    (Muse has 16 of each), and the fold / A-scale LDS knobs are measured at V4.1-Flash's dims only. route_i8
+    (offset int8 combine rows) comes with the base tune: Muse's per-route RMS norm amplifies the transport
+    error of small routes, which int8 halves. Without the per-token combine wait every launch ends with every
+    rank, so the runtime shares the staged route's payload arena.
+    """
+    config = _tune_v4_pro_large(config, bucket)
+    return replace(
+        config, fused_stage2=replace(config.fused_stage2, comb_tok_wait=False)
+    )
 
 
 def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
