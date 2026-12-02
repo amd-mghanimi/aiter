@@ -2,6 +2,8 @@
 # Copyright (c) 2025 FlyDSL Project Contributors
 """A8W4/A4W4 GEMM utilities for MegaMoE v2 Stage1."""
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
@@ -14,6 +16,12 @@ from ..kernels_common import LOG2E
 from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 _PACK = 2  # fp4 micro-scale pack (per-32 E8M0): pack_M = pack_N = pack_K = 2
+
+
+def w1_gate_up_separated() -> bool:
+    """Whether W1 is laid out gate rows then up rows (see BWeightLoader._stripe).
+    Declared in the Stage1 AOT cache keys (aiter/aot/flydsl/sources.py)."""
+    return os.environ.get("AITER_MEGA_W1_GATE_UP", "interleaved") == "separated"
 
 
 @flyc.jit
@@ -382,7 +390,9 @@ class AS2RLoader:
 class BWeightLoader:
     """Per-K-step fp4 gate&up weights VMEM->reg (i32x8, 128b widened). shuffle_weight_w4 N-major layout."""
 
-    def __init__(self, *, w_rsrc, num_acc_n, model_dim, cache_modifier=0):
+    def __init__(
+        self, *, w_rsrc, num_acc_n, model_dim, cache_modifier=0, inter_dim=None
+    ):
         self._w_rsrc = w_rsrc
         self._num_acc_n = num_acc_n
         self._cache_modifier = int(cache_modifier)
@@ -391,11 +401,32 @@ class BWeightLoader:
         self._stride_klane = 256
         self._stride_k0 = 1024
         self._stride_n0 = model_dim * 8
+        self._separated_inter = inter_dim if w1_gate_up_separated() else None
+
+    def _stripe(self, row_base_i32, ni):
+        """The 16-row stripe holding row stripe ``ni`` of the tile at ``row_base``.
+
+        The tiles read W1 as gate/up stripes interleaved (g0, u0, g1, u1, ...). Under
+        AITER_MEGA_W1_GATE_UP=separated, W1 is AITER's 16x16 ``shuffle_weight`` of the
+        loaded ``[gate; up]`` rows instead (the staged MoE kernels' layout): the same
+        stripes, with gate stripe j at j and up stripe j at inter_dim // 16 + j.
+        """
+        n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
+        if const_expr(self._separated_inter is None):
+            return n_blk
+        per_expert = 2 * self._separated_inter // 16
+        expert = n_blk // fx.Int32(per_expert)
+        local = n_blk - expert * fx.Int32(per_expert)
+        return (
+            expert * fx.Int32(per_expert)
+            + (local % fx.Int32(2)) * fx.Int32(self._separated_inter // 16)
+            + local // fx.Int32(2)
+        )
 
     def _load_pack(self, row_base_i32, ni, kstep_i32, ksub):
         lane_row = fx.Int32(self._lane % 16)
         lane_k = fx.Int32(self._lane // 16)
-        n_blk = (row_base_i32 // fx.Int32(16)) + fx.Int32(ni)
+        n_blk = self._stripe(row_base_i32, ni)
         k0 = kstep_i32 * fx.Int32(2) + fx.Int32(ksub)
         byte = (
             n_blk * fx.Int32(self._stride_n0)
