@@ -272,7 +272,7 @@ AOT_CACHES = {
             "kernels/mega_moe/gemm_util.py",
             "kernels/mega_moe/mega_moe_config.py",
         ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
+        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR", "AITER_MEGA_W1_GATE_UP"),
     },
     "mega_moe_small_m_stage1": {
         "sources": (
@@ -293,7 +293,7 @@ AOT_CACHES = {
             "kernels/mega_moe/mega_moe_stage2.py",
             "kernels/mega_moe/weights.py",
         ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
+        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR", "AITER_MEGA_W1_GATE_UP"),
     },
     "mega_moe_large_m_stage1": {
         "sources": (
@@ -315,7 +315,7 @@ AOT_CACHES = {
             "kernels/mega_moe/quant.py",
             "kernels/mega_moe/weights.py",
         ),
-        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR",),
+        "env": ("AITER_MEGA_FIXED_SLOT_MAX_MTPR", "AITER_MEGA_W1_GATE_UP"),
     },
     "mega_moe_stage2": {
         "sources": (

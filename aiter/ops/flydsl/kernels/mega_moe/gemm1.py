@@ -478,6 +478,7 @@ def build_fused_gemm1(*, x_tensor, w_rsrc, sw_rsrc, sx_rsrc,
         num_acc_n=num_acc_n,
         model_dim=model_dim,
         cache_modifier=b_cache_modifier,
+        inter_dim=inter_dim,
     )
     b_scale = BScaleLoader(scale_rsrc=sw_rsrc, num_acc_n=num_acc_n, model_dim=model_dim)
     a_scale = AScaleLoader(
