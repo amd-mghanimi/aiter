@@ -62,8 +62,21 @@ V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
 # EP8 Muse Spark: 256 experts, top-8, unclamped SwiGLU, MXFP4 activations and weights.
 MUSE_SPARK_EP8_LAYOUT = (8, 32, 4096, 4096)
 MUSE_SPARK_FUSED_LAYOUT = (8, 4096, 4096, 256, 8)
+# EP8 Muse Spark with B replica slots a rank (replica_plan: 32 home experts + B slots, 8 * (32 + B) virtual
+# experts): the expert shape is unchanged, so the Muse large-input tune applies as is.
+MUSE_SPARK_REPLICA_SLOTS = (1, 2, 4, 8)
+MUSE_SPARK_REPLICA_EP8_LAYOUTS = frozenset(
+    (8, 32 + b, 4096, 4096) for b in MUSE_SPARK_REPLICA_SLOTS
+)
+MUSE_SPARK_FUSED_LAYOUTS = frozenset(
+    {
+        MUSE_SPARK_FUSED_LAYOUT,
+        *((8, 4096, 4096, 8 * (32 + b), 8) for b in MUSE_SPARK_REPLICA_SLOTS),
+    }
+)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
-# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash and EP8 Muse Spark (large-input A4W4 only).
+# serve: EP8 DeepSeek-V4-Pro, EP4 / EP2 / EP8 DeepSeek-V4.1-Flash and EP8 Muse Spark, with or without replica
+# slots (large-input A4W4 only).
 FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
@@ -75,15 +88,15 @@ FUSED_LAYOUTS = frozenset(
                 V41_FLASH_EP8_LAYOUT,
             )
         ),
-        MUSE_SPARK_FUSED_LAYOUT,
+        *MUSE_SPARK_FUSED_LAYOUTS,
     }
 )
 # The swiglu_limit a fused layout is tuned and tested with (others: 10.0).
-FUSED_SWIGLU_LIMITS = {MUSE_SPARK_FUSED_LAYOUT: 0.0}
+FUSED_SWIGLU_LIMITS = dict.fromkeys(MUSE_SPARK_FUSED_LAYOUTS, 0.0)
 # Layouts the fused kernels serve with A4W4 only.
-FUSED_A4W4_ONLY_LAYOUTS = frozenset({MUSE_SPARK_FUSED_LAYOUT})
+FUSED_A4W4_ONLY_LAYOUTS = MUSE_SPARK_FUSED_LAYOUTS
 # Layouts only the large-input kernel serves; their small inputs take the staged route.
-LARGE_M_ONLY_LAYOUTS = frozenset({MUSE_SPARK_FUSED_LAYOUT})
+LARGE_M_ONLY_LAYOUTS = MUSE_SPARK_FUSED_LAYOUTS
 # Quant modes of the fused routes (small- and large-input kernels alike). A4W4 starts from a layout's A8W4 tune and
 # takes its own changes on top (_tune_a4w4_small / _tune_a4w4_large).
 FUSED_QUANTS = ("a8w4", "a4w4")
@@ -1857,7 +1870,7 @@ def _tune_a4w4_large(
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket)
-    if layout == MUSE_SPARK_EP8_LAYOUT:
+    if layout == MUSE_SPARK_EP8_LAYOUT or layout in MUSE_SPARK_REPLICA_EP8_LAYOUTS:
         return _tune_muse_spark_large(config, bucket)
     return config
 

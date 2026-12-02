@@ -16,6 +16,7 @@ pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
 pytest.importorskip("mori.shmem", reason="MegaMoE's runtime imports mori")
 
 import hashlib
+import itertools
 from dataclasses import astuple, fields, replace
 
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
@@ -141,6 +142,39 @@ def test_muse_spark_fused_gate():
     assert layout in LARGE_M_ONLY_LAYOUTS
 
 
+def test_muse_spark_replica_fused_gate():
+    """Muse with 1/2/4/8 replica slots a rank (8 * (32 + B) virtual experts) takes the large-input
+    route like Muse, and only those slot counts do."""
+    for slots in (1, 2, 4, 8):
+        layout = {**MUSE_SPARK, "experts": 8 * (32 + slots)}
+        assert fused_layout_supported(**layout), slots
+        for field, value in (("quant", "a8w4"), ("swiglu_limit", 10.0)):
+            assert not fused_layout_supported(**{**layout, field: value}), (
+                slots,
+                field,
+            )
+        assert (8, 4096, 4096, 8 * (32 + slots), 8) in LARGE_M_ONLY_LAYOUTS
+    for slots in (3, 5, 16):
+        assert not fused_layout_supported(
+            **{**MUSE_SPARK, "experts": 8 * (32 + slots)}
+        ), slots
+
+
+@pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
+def test_muse_spark_replica_layouts_take_the_muse_large_m_tune(mtpr):
+    """The replica layouts keep the expert shape, so every large-input bucket takes the Muse tune."""
+    for bucket in large_m_buckets(mtpr):
+        home = select_fused_config(bucket, mtpr, quant="a4w4", **MUSE_SPARK_SHAPE)
+        for slots in (1, 2, 4, 8):
+            replica = select_fused_config(
+                bucket,
+                mtpr,
+                quant="a4w4",
+                **{**MUSE_SPARK_SHAPE, "experts_per_rank": 32 + slots},
+            )
+            assert replica == home, (bucket, slots)
+
+
 @pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
 def test_muse_spark_large_m_tune(mtpr):
     configs = [
@@ -156,20 +190,23 @@ def test_muse_spark_large_m_tune(mtpr):
 
 
 def test_muse_spark_large_m_specs():
-    """Muse's buffers stay inside 32-bit offsets at top-8, and only a post-route norm
-    instance's Combine spec (its compile key) carries the norm."""
+    """Muse's buffers, with or without replica slots, stay inside 32-bit offsets at
+    top-8, and only a post-route norm instance's Combine spec (its compile key) carries
+    the norm."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
     )
 
-    for mtpr in LARGE_M_MTPRS:
-        config = select_fused_config(mtpr, mtpr, quant="a4w4", **MUSE_SPARK_SHAPE)
+    for mtpr, epr in itertools.product(LARGE_M_MTPRS, (32, 33, 34, 36, 40)):
+        config = select_fused_config(
+            mtpr, mtpr, quant="a4w4", **{**MUSE_SPARK_SHAPE, "experts_per_rank": epr}
+        )
         num_valid_max, _, _, _ = LargeMRuntime.payload_capacity(
             world_size=8,
             model_dim=4096,
             inter_dim=4096,
-            experts=256,
+            experts=8 * epr,
             topk=8,
             max_tok_per_rank=mtpr,
             a_dtype="fp4",
@@ -180,11 +217,11 @@ def test_muse_spark_large_m_specs():
             "topk": 8,
             "npes": 8,
             "mtpr": mtpr,
-            "experts_per_rank": 32,
+            "experts_per_rank": epr,
             "num_valid_max": num_valid_max,
         }
         s2_spec, c_spec = large_m_kernel_specs(config, **kw)
-        assert dict(s2_spec)["comb_inp_nbytes"] < 1 << 31, mtpr
+        assert dict(s2_spec)["comb_inp_nbytes"] < 1 << 31, (mtpr, epr)
         assert "post_norm_eps" not in dict(c_spec)
         s2_norm, c_norm = large_m_kernel_specs(config, **kw, post_norm_eps=1e-6)
         assert s2_norm == s2_spec
