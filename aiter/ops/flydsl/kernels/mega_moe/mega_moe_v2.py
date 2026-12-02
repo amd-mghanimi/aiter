@@ -62,13 +62,21 @@ class MegaMoEV2:
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
         large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False,
-        post_route_norm: tuple[torch.Tensor, float] | None = None):
+        post_route_norm: tuple[torch.Tensor, float] | None = None, w1_gate_up: str = "interleaved"):
     # fmt: on
         """``post_route_norm=(gain, eps)``: forward() returns ``sum_k w_k * rms_norm(gain * y_k)``
         for the f32 ``[model_dim]`` gain, which may be rebound per layer through
-        ``post_route_norm_gain``. No small-input route is built with it."""
+        ``post_route_norm_gain``. No small-input route is built with it.
+
+        ``w1_gate_up``: the order of each expert's W1 stripes. "interleaved" (g0, u0, g1, u1, ...) or
+        "separated" (all gate stripes then all up stripes, AITER's 16x16 ``shuffle_weight`` of the
+        ``[gate; up]`` rows, as the staged MoE kernels hold them). The small-input route reads
+        "interleaved" only."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
+        if w1_gate_up not in ("interleaved", "separated"):
+            raise ValueError(f"MegaMoEV2 w1_gate_up must be 'interleaved' or 'separated', got {w1_gate_up!r}")
+        self.w1_gate_up_separated = w1_gate_up == "separated"
         if experts % world_size != 0:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
         if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
@@ -128,6 +136,10 @@ class MegaMoEV2:
             self._unit_wts = torch.ones(
                 self.mtpr, self.topk, dtype=torch.float32, device=self.dev
             )
+        if self.w1_gate_up_separated:
+            if small_m_mtprs:
+                raise ValueError("w1_gate_up='separated': the small-input route reads interleaved W1")
+            small_m_mtprs = ()
         if small_m_mtprs is None:
             small_m_mtprs = DEFAULT_SMALL_M_MTPRS if routed else ()
         layout = (self.world_size, self.model_dim, self.inter_dim, self.experts, self.topk)
@@ -231,6 +243,7 @@ class MegaMoEV2:
                 # The large-input route quantizes its bf16 input into the staged quant buffers.
                 quant_buffers=(self._s1_quant_x, self._s1_quant_scale),
                 post_route_norm_eps=self._post_route_norm_eps,
+                w1_gate_up_separated=self.w1_gate_up_separated,
             )
         self._small_m_runtimes = []
         if self._bundle_plan.small_m_mtprs:
@@ -866,6 +879,7 @@ class MegaMoEV2:
             act=self.act, situ_beta=self.situ_beta, situ_linear_beta=self.situ_linear_beta,
             a_dtype=self._a_dtype,
             out_dtype=self._a_dtype,
+            w1_gate_up_separated=self.w1_gate_up_separated,
         )
 
     def _select_config(self, tokens: int) -> MegaMoEConfig:
@@ -1024,6 +1038,7 @@ class MegaMoEV2:
             "situ_linear_beta": self.situ_linear_beta,
             "a_dtype": self._a_dtype,
             "out_dtype": self._a_dtype,
+            "w1_gate_up_separated": self.w1_gate_up_separated,
         }
         entry = self._active_bundle_entry
         use_bundle = (

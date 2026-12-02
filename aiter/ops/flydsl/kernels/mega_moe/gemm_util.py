@@ -2,8 +2,6 @@
 # Copyright (c) 2025 FlyDSL Project Contributors
 """A8W4/A4W4 GEMM utilities for MegaMoE v2 Stage1."""
 
-import os
-
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
@@ -16,12 +14,6 @@ from ..kernels_common import LOG2E
 from ..tensor_shim import buf_copy_load, buf_copy_store, ptr_buf_tensor
 
 _PACK = 2  # fp4 micro-scale pack (per-32 E8M0): pack_M = pack_N = pack_K = 2
-
-
-def w1_gate_up_separated() -> bool:
-    """Whether W1 is laid out gate rows then up rows (see BWeightLoader._stripe).
-    Declared in the Stage1 AOT cache keys (aiter/aot/flydsl/sources.py)."""
-    return os.environ.get("AITER_MEGA_W1_GATE_UP", "interleaved") == "separated"
 
 
 @flyc.jit
@@ -391,7 +383,14 @@ class BWeightLoader:
     """Per-K-step fp4 gate&up weights VMEM->reg (i32x8, 128b widened). shuffle_weight_w4 N-major layout."""
 
     def __init__(
-        self, *, w_rsrc, num_acc_n, model_dim, cache_modifier=0, inter_dim=None
+        self,
+        *,
+        w_rsrc,
+        num_acc_n,
+        model_dim,
+        cache_modifier=0,
+        inter_dim=None,
+        w1_gate_up_separated=False,
     ):
         self._w_rsrc = w_rsrc
         self._num_acc_n = num_acc_n
@@ -401,13 +400,13 @@ class BWeightLoader:
         self._stride_klane = 256
         self._stride_k0 = 1024
         self._stride_n0 = model_dim * 8
-        self._separated_inter = inter_dim if w1_gate_up_separated() else None
+        self._separated_inter = inter_dim if w1_gate_up_separated else None
 
     def _stripe(self, row_base_i32, ni):
         """The 16-row stripe holding row stripe ``ni`` of the tile at ``row_base``.
 
-        The tiles read W1 as gate/up stripes interleaved (g0, u0, g1, u1, ...). Under
-        AITER_MEGA_W1_GATE_UP=separated, W1 is AITER's 16x16 ``shuffle_weight`` of the
+        The tiles read W1 as gate/up stripes interleaved (g0, u0, g1, u1, ...). With
+        ``w1_gate_up_separated``, W1 is AITER's 16x16 ``shuffle_weight`` of the
         loaded ``[gate; up]`` rows instead (the staged MoE kernels' layout): the same
         stripes, with gate stripe j at j and up stripe j at inter_dim // 16 + j.
         """

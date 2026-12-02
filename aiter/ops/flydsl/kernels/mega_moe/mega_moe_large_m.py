@@ -2244,7 +2244,7 @@ def compile_mega_moe_stage1(
     async_a_copy: bool = False, use_tile_resource: bool = True,
     waves_per_eu_hint: int = 2, num_cu: int = 256, num_dispatch_cu: int = 32, b_nt: int = -1,
     work_shards: int = 4, payload_chunk_rows: int = 384, swiglu_limit: float = 0.0, fused_g2_chunk: int = 1,
-    payload_min_blocks: int = 0, a_dtype: str = "fp8",
+    payload_min_blocks: int = 0, a_dtype: str = "fp8", w1_gate_up_separated: bool = False,
 ):
     # fused_stage2 / fused_combine are hashable (key, value) specs and part of the compile key.
     # a_dtype: the dispatched rows and GEMM1 A are FP8 or packed FP4 (MXFP4); the GEMM1 output is FP8 for both.
@@ -3019,6 +3019,7 @@ def compile_mega_moe_stage1(
             evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=True,
             fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_SHORT_ROWS, fold_rows=G1_FOLD, row_map=g1_row_map,
             a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
+            w1_gate_up_separated=w1_gate_up_separated,
         )
         _do_scheduled_tile = g1_runners[1]
         _do_short_tile = g1_runners[2] if G1_SHORT_ROWS else None
@@ -3040,6 +3041,7 @@ def compile_mega_moe_stage1(
                 evec=G1_EPI_VEC, swiglu_limit=swiglu_limit, out_cache_modifier=G1_OUT_CACHE, tile_zero=True,
                 fused_v8=True, epi_lean=G1_EPI_LEAN, short_rows=G1_MID_ROWS, row_map=g1_row_map,
                 a_async_lds=G1_A_ASYNC, ascale_packed=G1_AS_PACK, a_dtype=a_dtype, pair_k=G1_PAIR_K,
+                w1_gate_up_separated=w1_gate_up_separated,
             )[2]
 
         if tid == fx.Int32(0):
@@ -3765,7 +3767,7 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
     fused_combine_args, sort_block_m=32, tile_n=256, tile_k=256, num_waves=4, grid_mult=4, pipe_weights=True,
     mfma_amajor=False, swizzle_a=True, async_a_copy=False, num_dispatch_cu=32,
     use_tile_resource=True, waves_per_eu_hint=2, b_nt=-1, work_shards=4, payload_chunk_rows=384,
-    swiglu_limit=0.0, fused_g2_chunk=1, payload_min_blocks=0, a_dtype="fp8"):
+    swiglu_limit=0.0, fused_g2_chunk=1, payload_min_blocks=0, a_dtype="fp8", w1_gate_up_separated=False):
     """The persistent kernel's launcher and its fused Stage2/Combine launch arguments.
 
     Returns ``(launch, fused, combine_cur_tok, combine_row_nbytes)``: ``fused`` are the i64 addresses that
@@ -3788,7 +3790,7 @@ def bind_mega_moe_stage1(*, model_dim, inter_dim, experts_per_rank, fuse_npes,
         waves_per_eu_hint=waves_per_eu_hint, num_cu=num_cu, num_dispatch_cu=num_dispatch_cu,
         b_nt=b_nt, work_shards=int(work_shards), payload_chunk_rows=payload_chunk_rows,
         swiglu_limit=swiglu_limit, fused_g2_chunk=int(fused_g2_chunk), payload_min_blocks=int(payload_min_blocks),
-        a_dtype=a_dtype,
+        a_dtype=a_dtype, w1_gate_up_separated=bool(w1_gate_up_separated),
     )
     fused = (fx.Int64(int(mtile_ctr)), *[fx.Int64(int(v)) for v in s2_args], *[fx.Int64(int(v)) for v in c_args[:6]])
     return launch, fused, int(c_args[6]), fx.Int32(int(c_args[7]))
@@ -3913,7 +3915,7 @@ class LargeMRuntime:
         quant: str, w1: torch.Tensor, w1_scale: torch.Tensor, w2: torch.Tensor, w2_scale: torch.Tensor,
         max_tok_per_rank: int, mega_scheme: str = "fixedslot", swiglu_limit: float = 0.0,
         state_slots: int = 1, payload_arena=None, s1_output_arena=None, combine_input=None,
-        quant_buffers=None, post_route_norm_eps: float | None = None):
+        quant_buffers=None, post_route_norm_eps: float | None = None, w1_gate_up_separated: bool = False):
     # fmt: on
         """``payload_arena`` / ``s1_output_arena`` / ``combine_input`` / ``quant_buffers``:
         storage shared by the routes of one MegaMoEV2 (see GroupMajorPayloadArena,
@@ -3922,7 +3924,9 @@ class LargeMRuntime:
         inputs); None allocates. The GEMM1 output is FP8 for both quants.
 
         ``post_route_norm_eps``: forward() returns ``sum_k w_k * rms_norm(gain * y_k)`` (Muse Spark's post-expert
-        norm) for the f32 ``[model_dim]`` ``norm_gain`` each call passes; GEMM2 rows travel unweighted."""
+        norm) for the f32 ``[model_dim]`` ``norm_gain`` each call passes; GEMM2 rows travel unweighted.
+
+        ``w1_gate_up_separated``: ``w1`` holds each expert's gate rows then its up rows (see BWeightLoader._stripe)."""
         if quant not in FUSED_QUANTS:
             raise ValueError(f"LargeMRuntime supports quant in {FUSED_QUANTS}")
         if experts % world_size != 0:
@@ -3962,6 +3966,7 @@ class LargeMRuntime:
         if self.state_slots <= 0:
             raise ValueError("state_slots must be positive")
         self.swiglu_limit = float(swiglu_limit)
+        self.w1_gate_up_separated = bool(w1_gate_up_separated)
         if self.swiglu_limit < 0:
             raise ValueError("swiglu_limit must be non-negative")
         self.post_route_norm_eps = None if post_route_norm_eps is None else float(post_route_norm_eps)
@@ -4463,6 +4468,7 @@ class LargeMRuntime:
             "fused_combine": c_spec,
             "fused_combine_args": c_args,
             "fused_g2_chunk": LARGE_M_G2_CHUNK,
+            "w1_gate_up_separated": self.w1_gate_up_separated,
         }
         return s1, kw
 
