@@ -68,7 +68,8 @@ class MegaMoEV2:
         with the f32 ``[model_dim]`` gain before the router weight, so forward()
         returns ``sum_k w_k * rms_norm(gain * y_k)`` (Muse Spark's post-expert
         norm). Routes travel unweighted and combine applies norm and weight;
-        staged route only. ``post_route_norm_gain`` may be rebound per layer."""
+        staged and large-input routes (no small-input route is built).
+        ``post_route_norm_gain`` may be rebound per layer."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
         if experts % world_size != 0:
@@ -117,14 +118,17 @@ class MegaMoEV2:
         # small-input capacities either way.
         self.post_route_norm_gain = None
         self._post_route_norm_eps = None
-        self._norm_route_wts = None
         if post_route_norm is not None:
             if small_m_mtprs:
-                raise ValueError("post_route_norm supports the staged route only")
+                raise ValueError("post_route_norm: the small-input route has no post-route norm")
             small_m_mtprs = ()
             gain, eps = post_route_norm
-            self.post_route_norm_gain = gain
             self._post_route_norm_eps = float(eps)
+            if not self._post_route_norm_eps > 0:
+                raise ValueError("post_route_norm eps must be positive")
+            self.post_route_norm_gain = gain
+            self._checked_norm_gain()
+            # The staged route dispatches unit weights; its combine weighs the normed routes.
             self._unit_wts = torch.ones(
                 self.mtpr, self.topk, dtype=torch.float32, device=self.dev
             )
@@ -160,7 +164,6 @@ class MegaMoEV2:
             large_m=(
                 fused
                 and routed
-                and post_route_norm is None
                 and self.mtpr in LARGE_M_MTPRS
             ),
         )
@@ -232,6 +235,7 @@ class MegaMoEV2:
                 combine_input=self._combine_input,
                 # The large-input route quantizes its bf16 input into the staged quant buffers.
                 quant_buffers=(self._s1_quant_x, self._s1_quant_scale),
+                post_route_norm_eps=self._post_route_norm_eps,
             )
         self._small_m_runtimes = []
         if self._bundle_plan.small_m_mtprs:
@@ -1098,6 +1102,7 @@ class MegaMoEV2:
         config=None,
         prepared=False,
         mask_invalid_slots=None,
+        post_route_norm=None,
     ):
         if config is None:
             config = self._select_config(run_tokens)
@@ -1114,18 +1119,23 @@ class MegaMoEV2:
             prepared=prepared,
         )
         combine_ids = topk_ids if mask_invalid_slots else None
-        return self._run_stage2(run_tokens, stream, slice_output, config, combine_ids)
+        return self._run_stage2(
+            run_tokens, stream, slice_output, config, combine_ids, post_route_norm
+        )
 
     def _run_stage2(
-        self, run_tokens, stream, slice_output, config: MegaMoEConfig, combine_ids=None
+        self, run_tokens, stream, slice_output, config: MegaMoEConfig, combine_ids=None,
+        post_route_norm=None,
     ):
-        """``combine_ids``: the top-k ids, when combine must skip their -1 slots."""
+        """``combine_ids``: the top-k ids, when combine must skip their -1 slots.
+        ``post_route_norm``: combine_no_stage1's (route weights, gain, eps)."""
         if config.stage2.aligned_pair:
             return self._run_aligned_pair_stage2(
-                run_tokens, config, stream, slice_output, combine_ids
+                run_tokens, config, stream, slice_output, combine_ids, post_route_norm
             )
         ret = self._run_fused_stage2(
-            run_tokens, config, stream, combine_ids=combine_ids
+            run_tokens, config, stream, combine_ids=combine_ids,
+            post_route_norm=post_route_norm,
         )
         return self._stage2_output(ret, run_tokens, slice_output)
 
@@ -1187,18 +1197,19 @@ class MegaMoEV2:
         route, capacity = route
         if route == ROUTE_LARGE_M:
             return self._large_m.forward(
-                x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens
+                x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens,
+                norm_gain=self._checked_norm_gain(),
             )
         if route == ROUTE_SMALL_M:
             runtime = self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
             return runtime.forward(
                 x_bf16, wts, topk_ids, slice_output=slice_output
             )
-        wts = self._route_weights_for_dispatch(wts)
         run_tokens = check_forward_inputs(
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim,
             topk=self.topk, device=self.dev,
         )
+        wts, norm = self._post_route_norm_args(wts, run_tokens)
         if self._s1_fixed_slot:
             # Into the instance's own buffers (compact prepare quantizes in place):
             # a forward allocates nothing.
@@ -1215,7 +1226,7 @@ class MegaMoEV2:
                 )
             return self._run_joint(
                 x_q, scales, wts, topk_ids, run_tokens, stream, slice_output,
-                mask_invalid_slots=mask_invalid_slots,
+                mask_invalid_slots=mask_invalid_slots, post_route_norm=norm,
             )
 
         config = self._select_config(run_tokens)
@@ -1239,6 +1250,7 @@ class MegaMoEV2:
             config=config,
             prepared=True,
             mask_invalid_slots=mask_invalid_slots,
+            post_route_norm=norm,
         )
 
     def forward_prequant(
@@ -1265,40 +1277,47 @@ class MegaMoEV2:
                 stream=stream,
                 slice_output=slice_output,
                 max_tokens=max_tokens,
+                norm_gain=self._checked_norm_gain(),
             )
-        wts = self._route_weights_for_dispatch(wts)
+        wts, norm = self._post_route_norm_args(wts, run_tokens)
         launch_stream = torch_stream(stream)
         if stream is None:
             return self._run_joint(
                 x_q, scales, wts, topk_ids, run_tokens, launch_stream, slice_output,
-                mask_invalid_slots=mask_invalid_slots,
+                mask_invalid_slots=mask_invalid_slots, post_route_norm=norm,
             )
         with torch.cuda.stream(launch_stream):
             return self._run_joint(
                 x_q, scales, wts, topk_ids, run_tokens, launch_stream, slice_output,
-                mask_invalid_slots=mask_invalid_slots,
+                mask_invalid_slots=mask_invalid_slots, post_route_norm=norm,
             )
 
     forward_bf16 = forward
     __call__ = forward
 
-    def _route_weights_for_dispatch(self, wts):
-        """Under post_route_norm, keep the router weights for combine and send
-        the routes unit weights, so GEMM2 writes them unweighted."""
-        if self._post_route_norm_eps is None:
-            return wts
-        if wts.dtype != torch.float32 or not wts.is_contiguous():
-            raise ValueError("post_route_norm needs contiguous float32 router weights")
-        self._norm_route_wts = wts
-        return self._unit_wts[: wts.shape[0]]
-
-    def _combine_post_route_norm(self):
+    def _checked_norm_gain(self):
+        """The post-route norm gain (None without the norm), checked before any launch:
+        a rank that raises after its dispatch would leave its peers waiting."""
         if self._post_route_norm_eps is None:
             return None
         gain = self.post_route_norm_gain
-        if gain.dtype != torch.float32 or not gain.is_contiguous():
-            raise ValueError("post_route_norm_gain must be contiguous float32")
-        return (self._norm_route_wts, gain, self._post_route_norm_eps)
+        if not isinstance(gain, torch.Tensor) or gain.dtype != torch.float32 or not gain.is_contiguous():
+            raise ValueError("post_route_norm_gain must be a contiguous float32 tensor")
+        if tuple(gain.shape) != (self.model_dim,) or gain.device != self.dev:
+            raise ValueError(f"post_route_norm_gain must have shape ({self.model_dim},) on {self.dev}")
+        return gain
+
+    def _post_route_norm_args(self, wts, run_tokens):
+        """(dispatch weights, combine post_route_norm) of a staged call: under the norm the
+        routes go out with unit weights and combine weighs them with the router's ``wts``."""
+        if self._post_route_norm_eps is None:
+            return wts, None
+        if wts.dtype != torch.float32 or not wts.is_contiguous():
+            raise ValueError("post_route_norm needs contiguous float32 router weights")
+        if tuple(wts.shape) != (run_tokens, self.topk) or wts.device != self.dev:
+            raise ValueError(f"wts must have shape ({run_tokens}, {self.topk}) on {self.dev}")
+        gain = self._checked_norm_gain()
+        return self._unit_wts[:run_tokens], (wts, gain, self._post_route_norm_eps)
 
     def _build_fused_stage2(self):
         from .mega_moe_stage2 import (
@@ -1496,6 +1515,7 @@ class MegaMoEV2:
         combine: bool = True,
         scatter_vec: int = 8,
         combine_ids=None,
+        post_route_norm=None,
     ):
         comb_op = self.comb_op
         if stream is None:
@@ -1516,7 +1536,7 @@ class MegaMoEV2:
         return comb_op.combine_no_stage1(
             self._g2_combine_placeholder, None, combine_ids, cur_tok=run_tokens,
             enable_weights=False, stage2_p2p_quant=p2p_quant,
-            post_route_norm=self._combine_post_route_norm(),
+            post_route_norm=post_route_norm,
         )
 
     def _launch_aligned_pair_stage2(self, config: MegaMoEConfig, stream):
@@ -1536,6 +1556,7 @@ class MegaMoEV2:
         stream,
         slice_output: bool,
         combine_ids=None,
+        post_route_norm=None,
     ):
         """Overlap the common-pair kernel with the residual Stage2 kernel."""
         main_stream = torch.cuda.current_stream() if stream is None else stream
@@ -1566,6 +1587,6 @@ class MegaMoEV2:
             cur_tok=run_tokens,
             enable_weights=False,
             stage2_p2p_quant=config.p2p_quant,
-            post_route_norm=self._combine_post_route_norm(),
+            post_route_norm=post_route_norm,
         )
         return self._stage2_output(result, run_tokens, slice_output)
