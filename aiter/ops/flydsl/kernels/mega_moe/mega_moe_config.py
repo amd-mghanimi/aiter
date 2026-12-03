@@ -59,6 +59,10 @@ V41_FLASH_EP2_LAYOUT = (2, 192, 5120, 2304)
 V41_FLASH_EP8_LAYOUT = (8, 48, 5120, 2304)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
+# EP8 Muse Spark: 256 experts, top-8, unclamped SwiGLU, MXFP4 activations and weights. Only the large-input
+# kernel serves it (large_m_layout_supported).
+MUSE_SPARK_EP8_LAYOUT = (8, 32, 4096, 4096)
+MUSE_SPARK_LARGE_M_LAYOUT = (8, 4096, 4096, 256, 8)
 # (world_size, model_dim, inter_dim, experts, topk) of the layouts the fused (small- and large-input) kernels
 # serve: EP8 DeepSeek-V4-Pro and EP4 / EP2 / EP8 DeepSeek-V4.1-Flash.
 FUSED_LAYOUTS = frozenset(
@@ -475,6 +479,43 @@ def fused_layout_supported(
         and (world_size, model_dim, inter_dim, experts, topk) in FUSED_LAYOUTS
         and quant in FUSED_QUANTS
         and swiglu_limit == 10.0
+        and act == "silu"
+        and not fanout_masks
+    )
+
+
+def large_m_layout_supported(
+    *,
+    arch: str,
+    world_size: int,
+    model_dim: int,
+    inter_dim: int,
+    experts: int,
+    topk: int,
+    quant: str,
+    swiglu_limit: float,
+    act: str = "silu",
+    fanout_masks: tuple[int, ...] = (),
+) -> bool:
+    """Whether the large-input kernel supports this layout: a fused_layout_supported() layout, or EP8 Muse Spark
+    with A4W4 and unclamped SwiGLU."""
+    layout = (world_size, model_dim, inter_dim, experts, topk)
+    return fused_layout_supported(
+        arch=arch,
+        world_size=world_size,
+        model_dim=model_dim,
+        inter_dim=inter_dim,
+        experts=experts,
+        topk=topk,
+        quant=quant,
+        swiglu_limit=swiglu_limit,
+        act=act,
+        fanout_masks=fanout_masks,
+    ) or (
+        arch.split(":", 1)[0] == "gfx950"
+        and layout == MUSE_SPARK_LARGE_M_LAYOUT
+        and quant == "a4w4"
+        and swiglu_limit == 0.0
         and act == "silu"
         and not fanout_masks
     )
@@ -1844,7 +1885,19 @@ def _tune_a4w4_large(
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket)
+    if layout == MUSE_SPARK_EP8_LAYOUT:
+        return _tune_muse_spark_large(config, bucket)
     return config
+
+
+def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
+    """A4W4 EP8 Muse Spark: V4-Pro's large-input knobs without the per-token combine wait.
+    xcd_n stays off: it needs 8..15 GEMM1 n-tiles and GEMM2 n-blocks, and Muse has 16 of each.
+    """
+    config = _tune_v4_pro_large(config, bucket)
+    return replace(
+        config, fused_stage2=replace(config.fused_stage2, comb_tok_wait=False)
+    )
 
 
 def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:

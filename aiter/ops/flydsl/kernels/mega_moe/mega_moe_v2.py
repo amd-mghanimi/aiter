@@ -33,6 +33,7 @@ from .mega_moe_config import (
     build_mega_moe_bundle_plan,
     fixed_stage1_epoch_slot_count,
     fused_layout_supported,
+    large_m_layout_supported,
     small_m_cu_supported,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
@@ -60,10 +61,22 @@ class MegaMoEV2:
         max_tok_per_rank: int, mega_scheme: str = "fixedslot", stage2_p2p_quant: str = "auto",
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-        large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False):
+        large_m_state_slots: int = 1, small_m_mtprs: tuple[int, ...] | None = None, routed: bool = False,
+        post_route_norm: tuple[torch.Tensor, float] | None = None, w1_gate_up: str = "interleaved"):
     # fmt: on
+        """``post_route_norm=(gain, eps)``: forward() returns ``sum_k w_k * rms_norm(gain * y_k)``
+        for the f32 ``[model_dim]`` gain, which may be rebound per layer through
+        ``post_route_norm_gain``. No small-input route is built with it.
+
+        ``w1_gate_up``: the order of each expert's W1 stripes. "interleaved" (g0, u0, g1, u1, ...) or
+        "separated" (all gate stripes then all up stripes, AITER's 16x16 ``shuffle_weight`` of the
+        ``[gate; up]`` rows, as the staged MoE kernels hold them). The small-input route reads
+        "interleaved" only."""
         if quant not in ("a4w4", "a8w4"):
             raise ValueError("MegaMoEV2 quant must be 'a4w4' or 'a8w4'")
+        if w1_gate_up not in ("interleaved", "separated"):
+            raise ValueError(f"MegaMoEV2 w1_gate_up must be 'interleaved' or 'separated', got {w1_gate_up!r}")
+        self.w1_gate_up_separated = w1_gate_up == "separated"
         if experts % world_size != 0:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
         if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
@@ -108,20 +121,40 @@ class MegaMoEV2:
         # built and the plan picks one route per call (see MegaMoEBundlePlan.route_for). Without it the instance
         # holds the staged route only, the memory of a caller that never routes. small_m_mtprs pins the
         # small-input capacities either way.
+        self.post_route_norm_gain = None
+        self._post_route_norm_eps = None
+        if post_route_norm is not None:
+            if small_m_mtprs:
+                raise ValueError("post_route_norm: the small-input route has no post-route norm")
+            small_m_mtprs = ()
+            gain, eps = post_route_norm
+            self._post_route_norm_eps = float(eps)
+            if not self._post_route_norm_eps > 0:
+                raise ValueError("post_route_norm eps must be positive")
+            self.post_route_norm_gain = gain
+            self._checked_norm_gain()
+            self._unit_wts = torch.ones(
+                self.mtpr, self.topk, dtype=torch.float32, device=self.dev
+            )
+        if self.w1_gate_up_separated:
+            if small_m_mtprs:
+                raise ValueError("w1_gate_up='separated': the small-input route reads interleaved W1")
+            small_m_mtprs = ()
         if small_m_mtprs is None:
             small_m_mtprs = DEFAULT_SMALL_M_MTPRS if routed else ()
-        fused = fused_layout_supported(
-            arch=get_gfx_runtime(),
-            world_size=self.world_size,
-            model_dim=self.model_dim,
-            inter_dim=self.inter_dim,
-            experts=self.experts,
-            topk=self.topk,
-            quant=quant,
-            swiglu_limit=self.swiglu_limit,
-            act=self.act,
-            fanout_masks=self._initial_fanout_masks,
-        )
+        layout = {
+            "arch": get_gfx_runtime(),
+            "world_size": self.world_size,
+            "model_dim": self.model_dim,
+            "inter_dim": self.inter_dim,
+            "experts": self.experts,
+            "topk": self.topk,
+            "quant": quant,
+            "swiglu_limit": self.swiglu_limit,
+            "act": self.act,
+            "fanout_masks": self._initial_fanout_masks,
+        }
+        fused = fused_layout_supported(**layout)
         num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
         self._bundle_plan = build_mega_moe_bundle_plan(
             self.mtpr,
@@ -135,7 +168,7 @@ class MegaMoEV2:
                 tuple(small_m_mtprs) if fused and small_m_cu_supported(num_cu) else ()
             ),
             large_m=(
-                fused
+                large_m_layout_supported(**layout)
                 and routed
                 and self.mtpr in LARGE_M_MTPRS
             ),
@@ -159,6 +192,12 @@ class MegaMoEV2:
             gm_indexed_payload=compact and self.mtpr >= INDEXED_PAYLOAD_MIN_MTPR,
             max_total_recv_tokens=self.world_size)
         # fmt: on
+        if post_route_norm is not None:
+            # The norm's extra read of every route row is latency-bound; one block per CU hides it.
+            self.comb_cfg.combine_block_num = torch.cuda.get_device_properties(
+                self.dev
+            ).multi_processor_count
+            self.comb_cfg.combine_warp_num_per_block = 8
         self._build_route_arenas()
         self.comb_op = FlyDSLDispatchCombineIntraNodeOp(
             self.comb_cfg,
@@ -201,6 +240,8 @@ class MegaMoEV2:
                 combine_input=self._combine_input,
                 # The large-input route quantizes its bf16 input into the staged quant buffers.
                 quant_buffers=(self._s1_quant_x, self._s1_quant_scale),
+                post_route_norm_eps=self._post_route_norm_eps,
+                w1_gate_up_separated=self.w1_gate_up_separated,
             )
         self._small_m_runtimes = []
         if self._bundle_plan.small_m_mtprs:
@@ -836,6 +877,7 @@ class MegaMoEV2:
             act=self.act, situ_beta=self.situ_beta, situ_linear_beta=self.situ_linear_beta,
             a_dtype=self._a_dtype,
             out_dtype=self._a_dtype,
+            w1_gate_up_separated=self.w1_gate_up_separated,
         )
 
     def _select_config(self, tokens: int) -> MegaMoEConfig:
@@ -994,6 +1036,7 @@ class MegaMoEV2:
             "situ_linear_beta": self.situ_linear_beta,
             "a_dtype": self._a_dtype,
             "out_dtype": self._a_dtype,
+            "w1_gate_up_separated": self.w1_gate_up_separated,
         }
         entry = self._active_bundle_entry
         use_bundle = (
@@ -1067,6 +1110,7 @@ class MegaMoEV2:
         config=None,
         prepared=False,
         mask_invalid_slots=None,
+        post_route_norm=None,
     ):
         if config is None:
             config = self._select_config(run_tokens)
@@ -1083,18 +1127,23 @@ class MegaMoEV2:
             prepared=prepared,
         )
         combine_ids = topk_ids if mask_invalid_slots else None
-        return self._run_stage2(run_tokens, stream, slice_output, config, combine_ids)
+        return self._run_stage2(
+            run_tokens, stream, slice_output, config, combine_ids, post_route_norm
+        )
 
     def _run_stage2(
-        self, run_tokens, stream, slice_output, config: MegaMoEConfig, combine_ids=None
+        self, run_tokens, stream, slice_output, config: MegaMoEConfig, combine_ids=None,
+        post_route_norm=None,
     ):
-        """``combine_ids``: the top-k ids, when combine must skip their -1 slots."""
+        """``combine_ids``: the top-k ids, when combine must skip their -1 slots.
+        ``post_route_norm``: combine_no_stage1's (route weights, gain, eps)."""
         if config.stage2.aligned_pair:
             return self._run_aligned_pair_stage2(
-                run_tokens, config, stream, slice_output, combine_ids
+                run_tokens, config, stream, slice_output, combine_ids, post_route_norm
             )
         ret = self._run_fused_stage2(
-            run_tokens, config, stream, combine_ids=combine_ids
+            run_tokens, config, stream, combine_ids=combine_ids,
+            post_route_norm=post_route_norm,
         )
         return self._stage2_output(ret, run_tokens, slice_output)
 
@@ -1156,7 +1205,8 @@ class MegaMoEV2:
         route, capacity = route
         if route == ROUTE_LARGE_M:
             return self._large_m.forward(
-                x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens
+                x_bf16, wts, topk_ids, slice_output=slice_output, max_tokens=max_tokens,
+                norm_gain=self._checked_norm_gain(),
             )
         if route == ROUTE_SMALL_M:
             runtime = self._small_m_runtimes[self._bundle_plan.small_m_mtprs.index(capacity)]
@@ -1167,6 +1217,7 @@ class MegaMoEV2:
             x_bf16, wts, topk_ids, max_rows=self.mtpr, model_dim=self.model_dim,
             topk=self.topk, device=self.dev,
         )
+        wts, norm = self._post_route_norm_args(wts, run_tokens)
         if self._s1_fixed_slot:
             # Into the instance's own buffers (compact prepare quantizes in place):
             # a forward allocates nothing.
@@ -1183,7 +1234,7 @@ class MegaMoEV2:
                 )
             return self._run_joint(
                 x_q, scales, wts, topk_ids, run_tokens, stream, slice_output,
-                mask_invalid_slots=mask_invalid_slots,
+                mask_invalid_slots=mask_invalid_slots, post_route_norm=norm,
             )
 
         config = self._select_config(run_tokens)
@@ -1207,6 +1258,7 @@ class MegaMoEV2:
             config=config,
             prepared=True,
             mask_invalid_slots=mask_invalid_slots,
+            post_route_norm=norm,
         )
 
     def forward_prequant(
@@ -1233,21 +1285,47 @@ class MegaMoEV2:
                 stream=stream,
                 slice_output=slice_output,
                 max_tokens=max_tokens,
+                norm_gain=self._checked_norm_gain(),
             )
+        wts, norm = self._post_route_norm_args(wts, run_tokens)
         launch_stream = torch_stream(stream)
         if stream is None:
             return self._run_joint(
                 x_q, scales, wts, topk_ids, run_tokens, launch_stream, slice_output,
-                mask_invalid_slots=mask_invalid_slots,
+                mask_invalid_slots=mask_invalid_slots, post_route_norm=norm,
             )
         with torch.cuda.stream(launch_stream):
             return self._run_joint(
                 x_q, scales, wts, topk_ids, run_tokens, launch_stream, slice_output,
-                mask_invalid_slots=mask_invalid_slots,
+                mask_invalid_slots=mask_invalid_slots, post_route_norm=norm,
             )
 
     forward_bf16 = forward
     __call__ = forward
+
+    def _checked_norm_gain(self):
+        """The post-route norm gain (None without the norm), checked before any launch:
+        a rank that raises after its dispatch would leave its peers waiting."""
+        if self._post_route_norm_eps is None:
+            return None
+        gain = self.post_route_norm_gain
+        if not isinstance(gain, torch.Tensor) or gain.dtype != torch.float32 or not gain.is_contiguous():
+            raise ValueError("post_route_norm_gain must be a contiguous float32 tensor")
+        if tuple(gain.shape) != (self.model_dim,) or gain.device != self.dev:
+            raise ValueError(f"post_route_norm_gain must have shape ({self.model_dim},) on {self.dev}")
+        return gain
+
+    def _post_route_norm_args(self, wts, run_tokens):
+        """(dispatch weights, combine post_route_norm) of a staged call: under the norm the
+        routes go out with unit weights and combine weighs them with the router's ``wts``."""
+        if self._post_route_norm_eps is None:
+            return wts, None
+        if wts.dtype != torch.float32 or not wts.is_contiguous():
+            raise ValueError("post_route_norm needs contiguous float32 router weights")
+        if tuple(wts.shape) != (run_tokens, self.topk) or wts.device != self.dev:
+            raise ValueError(f"wts must have shape ({run_tokens}, {self.topk}) on {self.dev}")
+        gain = self._checked_norm_gain()
+        return self._unit_wts[:run_tokens], (wts, gain, self._post_route_norm_eps)
 
     def _build_fused_stage2(self):
         from .mega_moe_stage2 import (
@@ -1432,6 +1510,7 @@ class MegaMoEV2:
                     enable_weights=False,
                     stage2_p2p_quant=entry.config.p2p_quant,
                     mask_topk_ids=mask_topk_ids,
+                    post_route_norm_eps=self._post_route_norm_eps,
                 )
 
     def _run_fused_stage2(
@@ -1444,6 +1523,7 @@ class MegaMoEV2:
         combine: bool = True,
         scatter_vec: int = 8,
         combine_ids=None,
+        post_route_norm=None,
     ):
         comb_op = self.comb_op
         if stream is None:
@@ -1464,6 +1544,7 @@ class MegaMoEV2:
         return comb_op.combine_no_stage1(
             self._g2_combine_placeholder, None, combine_ids, cur_tok=run_tokens,
             enable_weights=False, stage2_p2p_quant=p2p_quant,
+            post_route_norm=post_route_norm,
         )
 
     def _launch_aligned_pair_stage2(self, config: MegaMoEConfig, stream):
@@ -1483,6 +1564,7 @@ class MegaMoEV2:
         stream,
         slice_output: bool,
         combine_ids=None,
+        post_route_norm=None,
     ):
         """Overlap the common-pair kernel with the residual Stage2 kernel."""
         main_stream = torch.cuda.current_stream() if stream is None else stream
@@ -1513,5 +1595,6 @@ class MegaMoEV2:
             cur_tok=run_tokens,
             enable_weights=False,
             stage2_p2p_quant=config.p2p_quant,
+            post_route_norm=post_route_norm,
         )
         return self._stage2_output(result, run_tokens, slice_output)
