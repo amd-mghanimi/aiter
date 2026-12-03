@@ -25,7 +25,6 @@ from .mega_moe_config import (
     DEFAULT_SMALL_M_MTPRS,
     INDEXED_PAYLOAD_MIN_MTPR,
     LARGE_M_MTPRS,
-    LARGE_M_ONLY_LAYOUTS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
     ROUTE_STAGED,
@@ -34,6 +33,7 @@ from .mega_moe_config import (
     build_mega_moe_bundle_plan,
     fixed_stage1_epoch_slot_count,
     fused_layout_supported,
+    large_m_layout_supported,
     small_m_cu_supported,
 )
 from .mega_moe_stage1 import stage1_output_nbytes
@@ -142,19 +142,19 @@ class MegaMoEV2:
             small_m_mtprs = ()
         if small_m_mtprs is None:
             small_m_mtprs = DEFAULT_SMALL_M_MTPRS if routed else ()
-        layout = (self.world_size, self.model_dim, self.inter_dim, self.experts, self.topk)
-        fused = fused_layout_supported(
-            arch=get_gfx_runtime(),
-            world_size=self.world_size,
-            model_dim=self.model_dim,
-            inter_dim=self.inter_dim,
-            experts=self.experts,
-            topk=self.topk,
-            quant=quant,
-            swiglu_limit=self.swiglu_limit,
-            act=self.act,
-            fanout_masks=self._initial_fanout_masks,
-        )
+        layout = {
+            "arch": get_gfx_runtime(),
+            "world_size": self.world_size,
+            "model_dim": self.model_dim,
+            "inter_dim": self.inter_dim,
+            "experts": self.experts,
+            "topk": self.topk,
+            "quant": quant,
+            "swiglu_limit": self.swiglu_limit,
+            "act": self.act,
+            "fanout_masks": self._initial_fanout_masks,
+        }
+        fused = fused_layout_supported(**layout)
         num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
         self._bundle_plan = build_mega_moe_bundle_plan(
             self.mtpr,
@@ -165,12 +165,10 @@ class MegaMoEV2:
             inter_dim=self.inter_dim,
             world_size=self.world_size,
             small_m_mtprs=(
-                tuple(small_m_mtprs)
-                if fused and small_m_cu_supported(num_cu) and layout not in LARGE_M_ONLY_LAYOUTS
-                else ()
+                tuple(small_m_mtprs) if fused and small_m_cu_supported(num_cu) else ()
             ),
             large_m=(
-                fused
+                large_m_layout_supported(**layout)
                 and routed
                 and self.mtpr in LARGE_M_MTPRS
             ),

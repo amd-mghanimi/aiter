@@ -20,10 +20,10 @@ from dataclasses import astuple, fields, replace
 
 from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     DEFAULT_SMALL_M_MTPRS,
+    FUSED_QUANTS,
     FUSED_TOKEN_BUCKETS,
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
-    LARGE_M_ONLY_LAYOUTS,
     MAX_MTPR_CLASS,
     ROUTE_LARGE_M,
     ROUTE_SMALL_M,
@@ -34,6 +34,7 @@ from aiter.ops.flydsl.kernels.mega_moe.mega_moe_config import (
     build_mega_moe_bundle_plan,
     fused_layout_supported,
     large_m_buckets,
+    large_m_layout_supported,
     large_m_runtime_knobs,
     nearest_token_bucket,
     select_fused_config,
@@ -133,12 +134,23 @@ def test_fused_layout_gate():
     assert small_m_cu_supported(256) and not small_m_cu_supported(128)
 
 
-def test_muse_spark_fused_gate():
-    assert fused_layout_supported(**MUSE_SPARK)
-    for field, value in (("quant", "a8w4"), ("swiglu_limit", 10.0), ("topk", 6)):
-        assert not fused_layout_supported(**{**MUSE_SPARK, field: value}), field
-    layout = (8, 4096, 4096, 256, 8)
-    assert layout in LARGE_M_ONLY_LAYOUTS
+def test_large_m_layout_gate():
+    for layout in (V4_PRO, V41_FLASH_EP4, V41_FLASH_EP2, V41_FLASH_EP8):
+        for quant in FUSED_QUANTS:
+            assert large_m_layout_supported(**{**layout, "quant": quant})
+        assert not large_m_layout_supported(**{**layout, "swiglu_limit": 0.0})
+    # Muse Spark: the large-input kernel only (not a fused layout, so no small-input route).
+    assert large_m_layout_supported(**MUSE_SPARK)
+    assert not fused_layout_supported(**MUSE_SPARK)
+    for field, value in (
+        ("arch", "gfx942"),
+        ("quant", "a8w4"),
+        ("swiglu_limit", 10.0),
+        ("topk", 6),
+        ("experts", 512),
+    ):
+        assert not large_m_layout_supported(**{**MUSE_SPARK, field: value}), field
+    assert not large_m_layout_supported(**MUSE_SPARK, act="situv2")
 
 
 @pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)

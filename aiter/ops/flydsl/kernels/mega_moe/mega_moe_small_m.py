@@ -53,7 +53,6 @@ from .gemm_ring import (
 from .mega_moe_config import (
     FUSED_QUANTS,
     FUSED_TOKEN_BUCKETS,
-    LARGE_M_ONLY_LAYOUTS,
     SMALL_M_MAX_MTPR,
     MegaMoEConfig,
     fused_layout_supported,
@@ -1535,7 +1534,6 @@ class SmallMRuntime:
                 inter_dim=self.inter_dim, experts=self.experts, topk=self.topk, quant=quant,
                 swiglu_limit=self.swiglu_limit, act=self.act,
             )
-            and (self.world_size, self.model_dim, self.inter_dim, self.experts, self.topk) not in LARGE_M_ONLY_LAYOUTS
             and small_m_cu_supported(torch.cuda.get_device_properties(self.dev).multi_processor_count)
         ):
             raise ValueError("SmallMRuntime supports the fused layouts on 8-XCD gfx950 only")

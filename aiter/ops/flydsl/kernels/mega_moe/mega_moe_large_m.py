@@ -63,9 +63,9 @@ from .mega_moe_config import (
     LARGE_M_MIN_TOKENS,
     LARGE_M_MTPRS,
     MegaMoEConfig,
-    fused_layout_supported,
     fused_quant,
     large_m_buckets,
+    large_m_layout_supported,
     large_m_runtime_knobs,
     select_fused_config,
 )
@@ -3933,7 +3933,7 @@ class LargeMRuntime:
             raise ValueError(f"experts={experts} must be divisible by world_size={world_size}")
         if max_tok_per_rank <= 0 or max_tok_per_rank & (max_tok_per_rank - 1):
             raise ValueError(f"max_tok_per_rank={max_tok_per_rank} must be a power of two")
-        if not fused_layout_supported(
+        if not large_m_layout_supported(
             arch=get_gfx_runtime(), world_size=world_size, model_dim=model_dim, inter_dim=inter_dim,
             experts=experts, topk=topk, quant=quant, swiglu_limit=float(swiglu_limit),
         ) or max_tok_per_rank not in LARGE_M_MTPRS:
