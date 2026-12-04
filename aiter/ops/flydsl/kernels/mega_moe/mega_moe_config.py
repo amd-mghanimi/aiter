@@ -65,11 +65,24 @@ K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
 # EP8 / EP4 Muse Spark: 256 experts, top-8, SiLU without a SwiGLU clamp, A4W4; the large-input kernel only
-# (LARGE_M_ONLY_LAYOUTS).
+# (LARGE_M_ONLY_LAYOUTS). With B replica slots a rank (replica_plan: 256 / world home experts + B slots,
+# world * (256 / world + B) virtual experts) the expert shape is unchanged, so every slot count takes one tune.
+# EP4 with slots passes 64 experts a rank: its second 64-expert wave gets its own dispatch CUs (_large_m_config).
 MUSE_SPARK_FUSED_LAYOUT = (8, 4096, 4096, 256, 8)
 MUSE_SPARK_EP8_LAYOUT = (8, 32, 4096, 4096)
 MUSE_SPARK_EP4_FUSED_LAYOUT = (4, 4096, 4096, 256, 8)
 MUSE_SPARK_EP4_LAYOUT = (4, 64, 4096, 4096)
+MUSE_SPARK_REPLICA_SLOTS = (1, 2, 4, 8)
+# (world_size, experts_per_rank, model_dim, inter_dim) of every Muse layout, and its fused-layout key.
+MUSE_SPARK_LAYOUTS = frozenset(
+    (world, 256 // world + b, 4096, 4096)
+    for world in (8, 4)
+    for b in (0, *MUSE_SPARK_REPLICA_SLOTS)
+)
+MUSE_SPARK_FUSED_LAYOUTS = frozenset(
+    (world, model_dim, inter_dim, world * epr, 8)
+    for world, epr, model_dim, inter_dim in MUSE_SPARK_LAYOUTS
+)
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
 V41_FLASH_DRAFT_EXPERTS = 128
@@ -88,8 +101,7 @@ FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
         K26_FUSED_LAYOUT,
-        MUSE_SPARK_FUSED_LAYOUT,
-        MUSE_SPARK_EP4_FUSED_LAYOUT,
+        *MUSE_SPARK_FUSED_LAYOUTS,
         *(
             (world, model_dim, inter_dim, world * epr, 6)
             for world, epr, model_dim, inter_dim in (
@@ -112,7 +124,7 @@ FUSED_QUANTS = ("a8w4", "a4w4")
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a large-input kernel.
 SMALL_M_ONLY_LAYOUTS = frozenset({V41_FLASH_EP8_DRAFT_LAYOUT})
 # (world_size, experts_per_rank, model_dim, inter_dim) of the FUSED_LAYOUTS layouts without a small-input kernel.
-LARGE_M_ONLY_LAYOUTS = frozenset({MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT})
+LARGE_M_ONLY_LAYOUTS = MUSE_SPARK_LAYOUTS
 # (world_size, experts_per_rank, model_dim, inter_dim) of the layouts whose expert outputs go back to their source
 # rank as BF16 rows on every route: the staged route's p2p_quant "auto" resolves to "none" at every MTPR, and the
 # small-input kernel sends BF16 rows on every rank (bf16_rows_always). The DSpark draft MoE's precision is that of
@@ -146,13 +158,11 @@ LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 # Kimi-K2.6 runs SiLU without a clamp, A8W4 only; EP8 / EP4 Muse Spark without a clamp, A4W4 only.
 _FUSED_SWIGLU_LIMITS = {
     K26_FUSED_LAYOUT: 0.0,
-    MUSE_SPARK_FUSED_LAYOUT: 0.0,
-    MUSE_SPARK_EP4_FUSED_LAYOUT: 0.0,
+    **dict.fromkeys(MUSE_SPARK_FUSED_LAYOUTS, 0.0),
 }
 _FUSED_LAYOUT_QUANTS = {
     K26_FUSED_LAYOUT: ("a8w4",),
-    MUSE_SPARK_FUSED_LAYOUT: ("a4w4",),
-    MUSE_SPARK_EP4_FUSED_LAYOUT: ("a4w4",),
+    **dict.fromkeys(MUSE_SPARK_FUSED_LAYOUTS, ("a4w4",)),
 }
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
 FUSED_TOKEN_BUCKETS = tuple(b for b in TOKEN_BUCKETS if b != 2)
@@ -2084,7 +2094,7 @@ def _tune_a4w4_large(
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket)
-    if layout in (MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT):
+    if layout in MUSE_SPARK_LAYOUTS:
         return _tune_muse_spark_large(config, bucket)
     return config
 
@@ -2092,7 +2102,7 @@ def _tune_a4w4_large(
 def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """A4W4 EP8 / EP4 Muse Spark: V4-Pro's large-input knobs without the per-token combine wait.
     xcd_n stays off: it needs 8..15 GEMM1 n-tiles and GEMM2 n-blocks, and Muse has 16 of each.
-    EP4 takes the EP8 knobs unswept.
+    EP4 takes the EP8 knobs unswept; replica layouts take their width's knobs.
     """
     config = _tune_v4_pro_large(config, bucket)
     return replace(
