@@ -53,8 +53,11 @@ def _fill_kernel(
 class ReplicaWeightPool:
     """``parts``: this rank's home weights for one layer, each with ``experts_per_rank``
     equal expert blocks along dim 0. ``windows`` are the ``[EPN + B]`` views to pass to
-    MegaMoEV2 (same dtype and trailing shape as the parts). Collective over ``group``
-    (``torch.distributed``; every rank builds its pools in the same order)."""
+    MegaMoEV2 (same dtype and trailing shape as the parts). Their home rows
+    (``windows[p][: parts[p].shape[0]]``) are a byte copy of the parts: a caller can use
+    them in place of the parts and free those, so the pool costs only its slots.
+    Collective over ``group`` (``torch.distributed``; every rank builds its pools in the
+    same order)."""
 
     def __init__(self, parts: Sequence[torch.Tensor], *, rank: int, world_size: int,
                  experts_per_rank: int, slots: int, group=None, programs: int = 32):
