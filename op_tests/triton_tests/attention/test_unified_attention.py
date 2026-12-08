@@ -3387,17 +3387,13 @@ def _run_one_q_block(
     monkeypatch,
     kernel="_unified_attention_kernel_gfx950",
     fields=("ONE_Q_BLOCK", "NUM_SPLITS"),
+    # the call's bound in place of the longest key length, as under CUDA graphs
     max_seqlen_k=None,
+    # "gate" passes an output gate, "rows" an output_rows selection
     epilogue=None,
 ):
-    """Run unified_attention with a spy on kernel and check it against the reference.
-
-    kernel names the launched kernel in the unified_attention module: the gfx950
-    gluon kernel, or kernel_unified_attention for the Triton 2d and 3d grids.
-    max_seqlen_k, when given, replaces the longest key length as the call's bound
-    (as a CUDA-graph caller passes it). epilogue "gate" passes an output gate,
-    "rows" an output_rows selection. Returns the recorded launches as
-    (grid, *fields).
+    """Run unified_attention with a spy on kernel, a kernel name in its module, and
+    check the output against the reference. Returns the launches as (grid, *fields).
     """
     query_lens = [q for q, _ in seq_lens]
     kv_lens_list = [kv for _, kv in seq_lens]
