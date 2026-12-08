@@ -3496,6 +3496,35 @@ def test_triton_unified_attn_one_q_block_segment_floor_epilogue(
     assert (floors[0] > 0) == floored, f"MIN_SEGMENT_TILES {floors[0]}"
 
 
+@pytest.mark.parametrize(
+    "num_segments, max_seqlen_k, min_keys, tile_size, want",
+    [
+        (4, 8192, 2048, 64, 4),
+        (4, 2048, 2048, 64, 1),
+        # 1088 + 961 keys
+        (4, 2049, 2048, 64, 1),
+        # four segments leave 2047 keys in the last; two leave 4095
+        (4, 8191, 2048, 64, 2),
+        # 6144 keys fill three segments, rounded down to two
+        (8, 6144, 2048, 64, 2),
+        # the table's count still bounds it
+        (2, 65536, 512, 64, 2),
+        (4, 100, 4096, 64, 1),
+    ],
+)
+def test_gfx950_one_block_num_segments(
+    num_segments, max_seqlen_k, min_keys, tile_size, want
+):
+    """Every tile-aligned segment of the longest sequence keeps the floor."""
+    module = sys.modules[unified_attention.__module__]
+    n = module._gfx950_one_block_num_segments(
+        num_segments, max_seqlen_k, min_keys, tile_size
+    )
+    assert n == want
+    segment = -(-max_seqlen_k // (n * tile_size)) * tile_size
+    assert n == 1 or max_seqlen_k - (n - 1) * segment >= min_keys
+
+
 class _TritonLaunchSpy:
     """Forward each launch and record the grid kind, grid, and ONE_Q_BLOCK.
 
