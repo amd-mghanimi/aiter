@@ -544,9 +544,12 @@ class MegaMoEV2:
         large-input kernels when this instance built them.
 
         Building an instance never preloads; without this call each kernel loads
-        at its first launch."""
-        self.preload_stage1_bundle()
-        self.preload_stage2_bundle()
+        at its first launch. A post_gemm2_rms_per_expert instance skips the staged
+        Stage1 / Stage2 bundles: its calls all take the large-input route
+        (_launch_route refuses the others)."""
+        if not self.post_gemm2_rms_per_expert:
+            self.preload_stage1_bundle()
+            self.preload_stage2_bundle()
         for runtime in self._small_m_runtimes:
             runtime.preload_aot_bundle()
         if self._large_m is not None:
