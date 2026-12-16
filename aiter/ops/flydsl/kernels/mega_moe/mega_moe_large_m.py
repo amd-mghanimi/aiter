@@ -6466,6 +6466,8 @@ class LargeMRuntime:
         self.epr = int(experts // world_size)
         self.topk = int(topk)
         self.mtpr = int(max_tok_per_rank)
+        # Before the first _select_config: the combine wire picks the layout's tune (select_fused_config).
+        self.bf16_rows = bool(bf16_rows)
         self._a_dtype = "fp4" if quant == "a4w4" else "fp8"
         # Packed FP4 rows hold two values a byte; the quant kernel writes them as uint8.
         self._a_row_bytes = self.model_dim // 2 if self._a_dtype == "fp4" else self.model_dim
@@ -6781,7 +6783,7 @@ class LargeMRuntime:
         return select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
             model_dim=self.model_dim, inter_dim=self.inter_dim, quant=fused_quant(self._a_dtype),
-            combine_wire="fp8",
+            combine_wire="bf16" if self.bf16_rows else "fp8",
         )
 
     def _select_config(self, tokens: int) -> MegaMoEConfig:
