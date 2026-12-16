@@ -3236,6 +3236,7 @@ def _fused_config(
     model_dim: int,
     inter_dim: int,
     quant: str,
+    combine_wire: str = "auto",
 ) -> MegaMoEConfig:
     layout = v41_flash_base_layout(
         world_size, experts_per_rank, model_dim, inter_dim
@@ -3262,6 +3263,10 @@ def _fused_config(
                 config = _with_v4_pro_a8w4_gemm_pipe(config)
             return config
         if layout in ERGO_EP8_LAYOUTS:
+            if combine_wire == "fp8":
+                # Ergo's FP8 combine rows are INT8 1x32 blocks (route_i8) with the FP8-wire knobs the BF16 rows
+                # exclude: the EP8 hidden-7168 tune as is.
+                return _tune_ep8_h7168_large(config, 1)
             return _tune_ergo_ep8_large(config)
         if layout == V41_FLASH_EP8_LAYOUT:
             return _tune_v41_flash_ep8_a8w4_large(config, bucket, mtpr)
@@ -3373,4 +3378,5 @@ def select_fused_config(
         model_dim,
         inter_dim,
         quant,
+        combine_wire,
     )
