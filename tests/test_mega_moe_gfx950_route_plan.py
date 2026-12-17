@@ -17,6 +17,7 @@ pytest.importorskip("flydsl", reason="MegaMoE is built with FlyDSL")
 install_mori_stand_in()
 
 import hashlib
+import itertools
 import types
 from dataclasses import astuple, fields, replace
 
@@ -217,22 +218,72 @@ def test_muse_spark_fused_layout(world):
 
 
 @pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
+def test_muse_spark_replica_layouts(world):
+    """Muse with 1/2/4/8 replica slots a rank (world * (256 / world + B) virtual experts) takes
+    the large-input route like Muse, and only those slot counts do."""
+    epr = 256 // world
+    for slots in (1, 2, 4, 8):
+        muse = dict(MUSE_SPARK, world_size=world, experts=world * (epr + slots))
+        assert fused_layout_supported(**muse), slots
+        assert not fused_layout_supported(**dict(muse, quant="a8w4")), slots
+        assert not fused_layout_supported(**dict(muse, swiglu_limit=10.0)), slots
+        with pytest.raises(ValueError, match="large-input-only"):
+            select_fused_config(
+                256,
+                256,
+                quant="a4w4",
+                **dict(_muse_spark_shape(world), experts_per_rank=epr + slots),
+            )
+    for slots in (3, 5, 16):
+        experts = world * (epr + slots)
+        assert not fused_layout_supported(
+            **dict(MUSE_SPARK, world_size=world, experts=experts)
+        ), slots
+
+
+@pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
+@pytest.mark.parametrize("mtpr", LARGE_M_MTPRS)
+def test_muse_spark_replica_layouts_take_the_muse_large_m_tune(mtpr, world):
+    """The replica layouts keep the expert shape, so every large-input bucket takes the Muse tune;
+    past 64 experts a rank (EP4 with slots) each 64-expert wave has its own dispatch CUs.
+    """
+    shape = _muse_spark_shape(world)
+    for bucket in large_m_buckets(mtpr):
+        home = select_fused_config(bucket, mtpr, quant="a4w4", **shape)
+        for slots in (1, 2, 4, 8):
+            epr = shape["experts_per_rank"] + slots
+            replica = select_fused_config(
+                bucket, mtpr, quant="a4w4", **dict(shape, experts_per_rank=epr)
+            )
+            dispatch_cu = -(-epr // 64) * home.stage1.num_dispatch_cu
+            expected = replace(
+                home, stage1=replace(home.stage1, num_dispatch_cu=dispatch_cu)
+            )
+            assert replica == expected, (bucket, slots)
+
+
+@pytest.mark.parametrize("world", MUSE_SPARK_WORLDS)
 def test_muse_spark_large_m_specs(world):
-    """Muse buffers fit 32-bit offsets; skip_pad limits; only a norm instance's Combine spec carries the norm."""
+    """Muse buffers, with or without replica slots, fit 32-bit offsets; skip_pad limits; only a norm instance's Combine
+    spec carries the norm."""
     from aiter.ops.flydsl.kernels.mega_moe.mega_moe_large_m import (
         LargeMRuntime,
         large_m_kernel_specs,
     )
 
-    for mtpr in LARGE_M_MTPRS:
+    eprs = [256 // world + slots for slots in (0, 1, 2, 4, 8)]
+    for mtpr, epr in itertools.product(LARGE_M_MTPRS, eprs):
         config = select_fused_config(
-            mtpr, mtpr, quant="a4w4", **_muse_spark_shape(world)
+            mtpr,
+            mtpr,
+            quant="a4w4",
+            **dict(_muse_spark_shape(world), experts_per_rank=epr),
         )
         num_valid_max, _, _, _ = LargeMRuntime.payload_capacity(
             world_size=world,
             model_dim=4096,
             inter_dim=4096,
-            experts=256,
+            experts=world * epr,
             topk=8,
             max_tok_per_rank=mtpr,
             a_dtype="fp4",
@@ -243,13 +294,13 @@ def test_muse_spark_large_m_specs(world):
             "topk": 8,
             "npes": world,
             "mtpr": mtpr,
-            "experts_per_rank": 256 // world,
+            "experts_per_rank": epr,
             "num_valid_max": num_valid_max,
         }
         s2_spec, c_spec = large_m_kernel_specs(config, **kw)
         s2 = dict(s2_spec)
-        assert s2["comb_inp_nbytes"] < 1 << 31, mtpr
-        assert bool(s2.get("g2_skip_pad")) == (world == 4 or mtpr < 32768), mtpr
+        assert s2["comb_inp_nbytes"] < 1 << 31, (mtpr, epr)
+        assert bool(s2.get("g2_skip_pad")) == (world == 4 or mtpr < 32768), (mtpr, epr)
         assert "post_norm" not in dict(c_spec)
         s2_norm, c_norm = large_m_kernel_specs(
             config, **kw, post_norm=True, post_norm_zero_centered=True

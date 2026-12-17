@@ -64,7 +64,10 @@ K26_FUSED_LAYOUT = (8, K26_MODEL_DIM, K26_INTER_DIM, 8 * KIMI_K26_EXPERTS_PER_RA
 K26_EP8_LAYOUT = (8, KIMI_K26_EXPERTS_PER_RANK, K26_MODEL_DIM, K26_INTER_DIM)
 # EP8 DeepSeek-V4-Pro, the default fused layout.
 V4_PRO_EP8_LAYOUT = (8, REFERENCE_EXPERTS_PER_RANK, V4_MODEL_DIM, V4_INTER_DIM)
-# EP8 / EP4 Muse Spark: 256 experts, top-8, 4096x4096, unclamped SiLU (large-input kernel only).
+# EP8 / EP4 Muse Spark: 256 experts, top-8, 4096x4096, unclamped SiLU (large-input kernel only). With B replica
+# slots a rank (replica_plan: 256 / world home experts + B slots, world * (256 / world + B) virtual experts) the
+# expert shape is unchanged, so every slot count takes one tune. EP4 with slots passes 64 experts a rank: its
+# second 64-expert wave gets its own dispatch CUs (_large_m_config).
 MUSE_SPARK_EXPERTS = 256
 MUSE_SPARK_MODEL_DIM, MUSE_SPARK_INTER_DIM = 4096, 4096
 MUSE_SPARK_FUSED_LAYOUT = (
@@ -92,6 +95,17 @@ MUSE_SPARK_EP4_LAYOUT = (
     MUSE_SPARK_EXPERTS // 4,
     MUSE_SPARK_MODEL_DIM,
     MUSE_SPARK_INTER_DIM,
+)
+MUSE_SPARK_REPLICA_SLOTS = (1, 2, 4, 8)
+# (world_size, experts_per_rank, model_dim, inter_dim) of every Muse layout, and its fused-layout key.
+MUSE_SPARK_LAYOUTS = frozenset(
+    (world, MUSE_SPARK_EXPERTS // world + b, MUSE_SPARK_MODEL_DIM, MUSE_SPARK_INTER_DIM)
+    for world in (8, 4)
+    for b in (0, *MUSE_SPARK_REPLICA_SLOTS)
+)
+MUSE_SPARK_FUSED_LAYOUTS = frozenset(
+    (world, model_dim, inter_dim, world * epr, 8)
+    for world, epr, model_dim, inter_dim in MUSE_SPARK_LAYOUTS
 )
 # DeepSeek-V4.1-Flash DSpark draft MoE (the shared expert computed apart): 128 routed experts, topk 3, the target
 # model's dims.
@@ -122,8 +136,7 @@ FUSED_LAYOUTS = frozenset(
     {
         (8, V4_MODEL_DIM, V4_INTER_DIM, 8 * REFERENCE_EXPERTS_PER_RANK, 6),
         K26_FUSED_LAYOUT,
-        MUSE_SPARK_FUSED_LAYOUT,
-        MUSE_SPARK_EP4_FUSED_LAYOUT,
+        *MUSE_SPARK_FUSED_LAYOUTS,
         *(
             (layout[0], *layout[2:], 384 + redundant, 6)
             for layout, redundants in V41_FLASH_FUSED_REDUNDANT.items()
@@ -143,8 +156,8 @@ FUSED_LAYOUTS = frozenset(
 FUSED_QUANTS = ("a8w4", "a4w4")
 # M3.1 has no large-input kernel: a call it cannot take goes staged.
 SMALL_M_ONLY_LAYOUTS = frozenset({M31_EP4_LAYOUT})
-# Muse Spark has no small-input kernel.
-LARGE_M_ONLY_LAYOUTS = frozenset({MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT})
+# Muse Spark, with or without replica slots, has no small-input kernel.
+LARGE_M_ONLY_LAYOUTS = MUSE_SPARK_LAYOUTS
 # (world_size, experts_per_rank, model_dim, inter_dim) -> the FUSED_QUANTS whose large-input kernel is built (every
 # FUSED_QUANTS quant elsewhere). The EP8 DSpark draft MoE's large-input route was measured with A4W4, its deployed
 # quant; A8W4 keeps the small-input route up to 1024 rows a rank and the staged route above, under every wire.
@@ -247,13 +260,11 @@ LARGE_M_MTPRS = (1024, 2048, 4096, 8192, 16384, 32768)
 _FUSED_SWIGLU_LIMITS = {
     K26_FUSED_LAYOUT: 0.0,
     M31_FUSED_LAYOUT: 7.0,
-    MUSE_SPARK_FUSED_LAYOUT: 0.0,
-    MUSE_SPARK_EP4_FUSED_LAYOUT: 0.0,
+    **dict.fromkeys(MUSE_SPARK_FUSED_LAYOUTS, 0.0),
 }
 _FUSED_LAYOUT_QUANTS = {
     K26_FUSED_LAYOUT: ("a8w4",),
-    MUSE_SPARK_FUSED_LAYOUT: ("a4w4",),
-    MUSE_SPARK_EP4_FUSED_LAYOUT: ("a4w4",),
+    **dict.fromkeys(MUSE_SPARK_FUSED_LAYOUTS, ("a4w4",)),
 }
 _FUSED_ACTS = {M31_FUSED_LAYOUT: "swigluoai"}
 # The fused kernels have no 2-token variant: 2 tokens take the 1-token config.
@@ -3086,7 +3097,7 @@ def _tune_a4w4_large(
         return _tune_v4_pro_large(config, bucket)
     if layout == V41_FLASH_EP8_LAYOUT:
         return _tune_v41_flash_ep8_a4w4_large(config, bucket, mtpr)
-    if layout in (MUSE_SPARK_EP8_LAYOUT, MUSE_SPARK_EP4_LAYOUT):
+    if layout in MUSE_SPARK_LAYOUTS:
         return _tune_muse_spark_large(config, bucket)
     return config
 
@@ -3106,7 +3117,8 @@ def _tune_muse_spark_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     """A4W4 EP8 / EP4 Muse Spark: V4-Pro's large-input knobs without the per-token combine wait, plus the
     GEMM1 fold_tail V4-Pro's hidden 7168 cannot fit in LDS.
     xcd_n stays off: it needs 8..15 GEMM1 n-tiles and GEMM2 n-blocks, and Muse has 16 of each.
-    EP4 takes the EP8 knobs; of them, only the GEMM1 fold_tail was measured at EP4.
+    EP4 takes the EP8 knobs; of them, only the GEMM1 fold_tail was measured at EP4. Replica layouts take their
+    width's knobs.
     """
     # Measured (norm instance): GEMM1 fold_tail gains 2-9% (8 and 4 ranks); GEMM2 fold_tail does not fit the LDS.
     config = _tune_v4_pro_large(config, bucket)
@@ -3146,8 +3158,11 @@ def _tune_v4_pro_large(config: MegaMoEConfig, bucket: int) -> MegaMoEConfig:
     return config
 
 
-# skip_pad's claim bytes must fit the A-scale LDS; top-8 layouts overflow it above these MTPRs.
-_SKIP_PAD_MAX_MTPR = {MUSE_SPARK_EP8_LAYOUT: 16384}
+# skip_pad's claim bytes must fit the A-scale LDS; top-8 layouts overflow it above these MTPRs (EP8 Muse, with or
+# without replica slots).
+_SKIP_PAD_MAX_MTPR = {
+    layout: 16384 for layout in MUSE_SPARK_LAYOUTS if layout[0] == 8
+}
 
 
 def _fit_skip_pad(config: MegaMoEConfig, layout, mtpr: int) -> MegaMoEConfig:
