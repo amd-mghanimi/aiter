@@ -77,6 +77,9 @@ ENV_NOT_CODE = frozenset(
         "AITER_FLYDSL_STAGE2_FP8",
         "AITER_MXFP4_INTERMEDIATE",
         "AITER_MXFP4_TUNE_SWIGLU_LIMIT",
+        # Where LargeMRuntime keeps its rows: the kernel takes the choice in its
+        # config (Gemm1Knobs.cached_payload), which is its key.
+        "AITER_MEGA_MOE_PAYLOAD_MEMORY",
         # A host-side argument audit of the GDN wrapper.
         "AITER_K5_OPT_CHECK",
         # FlyDSL's own cache.
