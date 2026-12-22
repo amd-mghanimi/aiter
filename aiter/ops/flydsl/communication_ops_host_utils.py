@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import weakref
+from typing import ClassVar
 
 import torch
 import torch.distributed as dist
@@ -21,6 +22,9 @@ def build_p2p_table(tensor, rank, world_size, device) -> torch.Tensor:
     """i64 table of intra-node P2P pointers to ``tensor`` on every peer."""
     import mori.shmem as ms
 
+    ptrs = CachedPayloadHeap.peer_ptrs_of(tensor.data_ptr())
+    if ptrs is not None:
+        return torch.tensor(ptrs, dtype=torch.int64, device=device)
     table = torch.zeros(world_size, dtype=torch.int64, device=device)
     for peer in range(world_size):
         ptr = ms.shmem_ptr_p2p(tensor.data_ptr(), rank, peer)
@@ -31,6 +35,99 @@ def build_p2p_table(tensor, rank, world_size, device) -> torch.Tensor:
             )
         table[peer] = ptr
     return table
+
+
+class CachedPayloadHeap:
+    """Bulk rows peers write into device memory that is not uncached, mapped over HIP IPC (``memory``: "finegrained"
+    or "cached", hipMalloc's default).
+
+    MoRI's symmetric heap is uncached. Over xGMI a CU store into it runs at link rate; over PCIe each store goes out
+    on its own (MI350P, 8 ranks all to all: 0.2 GB/s a rank, against 34 GB/s into cached memory, where the sender's L2
+    writes whole lines). A writer must therefore write its L2 back (a system release) before it publishes such rows.
+
+    ``tensors``: {name: (shape, dtype)}, the same on every rank; ``heap[name]`` is this rank's zeroed tensor and
+    build_p2p_table() finds its peers' addresses. The handles are exchanged through a MoRI tensor, so no process
+    group is needed. Collective over the MoRI PEs. The memory lives until the process ends (peers map it).
+    """
+
+    _PEERS: ClassVar[dict] = {}
+    _HANDLE_BYTES = 64
+
+    @classmethod
+    def peer_ptrs_of(cls, ptr):
+        return cls._PEERS.get(int(ptr))
+
+    def __init__(self, tensors, *, rank, world_size, device, memory="finegrained"):
+        import mori.shmem as ms
+        from mori.shmem import mori_shmem_create_tensor
+
+        flags = {
+            "cached": IpcHeap._HIP_DEVICE_MALLOC_DEFAULT,
+            "finegrained": IpcHeap._HIP_DEVICE_MALLOC_FINEGRAINED,
+        }[memory]
+        self._local = {}
+        inbox = mori_shmem_create_tensor(
+            (len(tensors), self._HANDLE_BYTES), torch.uint8
+        )
+        ms.shmem_barrier_all()
+        own = []
+        with torch.cuda.device(device):
+            for i, (name, (shape, dtype)) in enumerate(tensors.items()):
+                nbytes = max(1, torch.Size(shape).numel() * dtype.itemsize)
+                allocation = _IpcAllocation(
+                    IpcHeap.alloc(nbytes, flags), nbytes, device
+                )
+                allocation.exported = True
+                t = torch.as_tensor(allocation, device=device).view(dtype).view(*shape)
+                t.zero_()
+                self._local[name] = t
+                own.append(allocation.ptr)
+                handle = bytes(IpcHeap.get_mem_handle_bytes(allocation.ptr))
+                if len(handle) != self._HANDLE_BYTES:
+                    raise RuntimeError(f"hipIpcMemHandle_t of {len(handle)} bytes")
+                inbox[i].copy_(
+                    torch.frombuffer(bytearray(handle), dtype=torch.uint8).to(device)
+                )
+            torch.cuda.synchronize(device)
+            ms.shmem_barrier_all()
+            ptrs = [[0] * world_size for _ in own]
+            for peer in range(world_size):
+                if peer == rank:
+                    for i, ptr in enumerate(own):
+                        ptrs[i][peer] = ptr
+                    continue
+                base = ms.shmem_ptr_p2p(inbox.data_ptr(), rank, peer)
+                if not base:
+                    raise ValueError(
+                        f"CachedPayloadHeap: no intranode path to rank {peer}"
+                    )
+                remote = (
+                    _device_bytes(base, inbox.numel(), device).cpu().view(inbox.shape)
+                )
+                for i in range(len(own)):
+                    ptrs[i][peer] = IpcHeap.open_mem_handle(remote[i].numpy().tobytes())
+        ms.shmem_barrier_all()
+        for ptr, peers in zip(own, ptrs):
+            CachedPayloadHeap._PEERS[ptr] = peers
+
+    def __getitem__(self, name):
+        return self._local[name]
+
+
+def _device_bytes(ptr, nbytes, device):
+    """uint8 view (no copy) of mapped device memory."""
+
+    class _View:
+        def __init__(self):
+            self.__cuda_array_interface__ = {
+                "data": (int(ptr), False),
+                "shape": (int(nbytes),),
+                "typestr": "|u1",
+                "strides": None,
+                "version": 3,
+            }
+
+    return torch.as_tensor(_View(), device=device)
 
 
 # Symmetric heaps

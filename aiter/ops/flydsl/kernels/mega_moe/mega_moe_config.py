@@ -464,6 +464,10 @@ class Gemm1Knobs:
     # Large-input dispatch with merge_release: a payload chunk publishes its tiles without a system release; its
     # peer stores go to the uncached symmetric heap and are drained first (False: one L2 writeback per chunk).
     no_chunk_release: bool = False
+    # Large-input kernel: the payload rows, their headers and the combine rows are in cached peer memory
+    # (CachedPayloadHeap, for ranks linked by PCIe), so every publish of such rows follows a system release and the
+    # combine acquires before it reads a token's rows (False: they are in the uncached symmetric heap).
+    cached_payload: bool = False
     # Large-input GEMM1 copies A to LDS with async LDS DMA, so a K-step's first A read does not wait for the next
     # step's A copy (False: the compiler makes it wait, as it cannot tell the two LDS buffers apart).
     a_async_lds: bool = False
@@ -3069,6 +3073,16 @@ def large_m_bf16_wire(config: MegaMoEConfig) -> MegaMoEConfig:
             route_i8=False,
             ret_merge=0,
             row_align=0,
+        ),
+    )
+
+
+def large_m_cached_payload(config: MegaMoEConfig) -> MegaMoEConfig:
+    """Large-input ``config`` with its rows in cached peer memory (Gemm1Knobs.cached_payload)."""
+    return replace(
+        config,
+        gemm1_knobs=replace(
+            config.gemm1_knobs, cached_payload=True, no_chunk_release=False
         ),
     )
 

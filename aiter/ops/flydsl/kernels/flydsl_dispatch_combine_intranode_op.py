@@ -419,17 +419,32 @@ class GroupMajorPayloadArena:
     epochs and ready flags are not shared.
     """
 
-    def __init__(self, capacities):
-        """``capacities``: the group_major_capacity() of every op that will view this arena."""
-        self.rx_bytes = max(rows * row_bytes for _, rows, row_bytes, _ in capacities)
-        self.scale_i32 = max(
-            max(1, rows * scale_n) for _, rows, _, scale_n in capacities
+    @staticmethod
+    def tensor_specs(capacities):
+        """{name: (shape, dtype)} of the arena's tensors for the ops of ``capacities``."""
+        return {
+            "rx": ((max(rows * n for _, rows, n, _ in capacities),), torch.int8),
+            "scale": (
+                (max(max(1, rows * n) for _, rows, _, n in capacities),),
+                torch.int32,
+            ),
+            "wts": ((max(nvm for nvm, _, _, _ in capacities),), torch.float32),
+            "srcmap": ((max(nvm for nvm, _, _, _ in capacities),), torch.int32),
+        }
+
+    def __init__(self, capacities, *, heap=None):
+        """``capacities``: the group_major_capacity() of every op that will view this arena.
+        ``heap``: a CachedPayloadHeap holding tensor_specs() (None: MoRI's symmetric heap).
+        """
+        t = {
+            name: _zeroed_sym(*spec) if heap is None else heap[name]
+            for name, spec in self.tensor_specs(capacities).items()
+        }
+        self.rx, self.scale, self.wts, self.srcmap = (
+            t[n] for n in ("rx", "scale", "wts", "srcmap")
         )
-        self.route_rows = max(nvm for nvm, _, _, _ in capacities)
-        self.rx = _zeroed_sym((self.rx_bytes,), torch.int8)
-        self.scale = _zeroed_sym((self.scale_i32,), torch.int32)
-        self.wts = _zeroed_sym((self.route_rows,), torch.float32)
-        self.srcmap = _zeroed_sym((self.route_rows,), torch.int32)
+        self.rx_bytes, self.scale_i32 = self.rx.numel(), self.scale.numel()
+        self.route_rows = self.wts.numel()
 
 
 class FlyDSLDispatchGroupMajorOp:

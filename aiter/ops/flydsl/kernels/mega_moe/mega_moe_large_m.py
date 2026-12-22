@@ -10,6 +10,7 @@ mega_moe_config.LARGE_M_MTPRS.
 
 import functools
 import hashlib
+import os
 from enum import IntEnum
 from typing import NamedTuple
 
@@ -28,6 +29,7 @@ from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.jit.utils.chip_info import get_gfx_runtime, get_lds_capacity_bytes
 from aiter.utility import dtypes
 
+from ...communication_ops_host_utils import CachedPayloadHeap
 from .. import communication_ops_utils as comm_ops
 
 # The combine accumulation uses the buffer instruction's SGPR soffset field, which the
@@ -36,6 +38,7 @@ from ..buffer_ops import buffer_load, buffer_store, create_buffer_resource_from_
 from ..flydsl_dispatch_combine_intranode_op import (
     FlyDSLDispatchCombineConfig,
     FlyDSLDispatchCombineIntraNodeOp,
+    GroupMajorPayloadArena,
     _zeroed_sym,
     build_p2p_table,
     group_major_capacity,
@@ -83,6 +86,7 @@ from .mega_moe_config import (
     fused_quant,
     large_m_bf16_wire,
     large_m_buckets,
+    large_m_cached_payload,
     large_m_cu_fit,
     large_m_layout_mtpr,
     large_m_post_norm,
@@ -1634,7 +1638,7 @@ def emit_dispatch_group(
 def emit_presend(
     *, num_waves, fz_k, fz_epr, fz_mtpr, rank, fz_npes, fz_total_experts, fz_nbytes, fz_n_i32, fz_scale_n_i32,
     fz_enable_scales, addr_disp, addr_in_tok, addr_in_sc, addr_in_idx, i32_cur_tok, worker, workers, payload_epoch,
-    presend_experts, presend_limit=None, fz_unit_i32=4, presend_from=None,
+    presend_experts, presend_limit=None, fz_unit_i32=4, presend_from=None, cached=False,
 ):
 # fmt: on
     """Dedup rows, before the plan: send every token row whose lowest expert at a destination is one of that
@@ -1697,6 +1701,8 @@ def emit_presend(
                         token_row * fx.Int32(fz_scale_n_i32) + lane * fx.Int32(4))
             # The row's peer stores (uncached symmetric heap) completed before the stamp is issued.
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+            if const_expr(cached):
+                comm_ops.fence_system_release()
             if lane == fx.Int32(0):
                 store_at(payload_epoch, AddrBuffer(load_at(AddrBuffer(p_row_arrived), destination, fx.Int64, 1)),
                     token_row)
@@ -1707,7 +1713,7 @@ def emit_presend(
 def emit_presend_ordered(
     *, num_waves, fz_k, fz_epr, fz_mtpr, rank, fz_npes, fz_total_experts, fz_nbytes, fz_n_i32, fz_scale_n_i32,
     fz_enable_scales, addr_disp, addr_in_tok, addr_in_sc, addr_in_idx, i32_cur_tok, worker, senders, payload_epoch,
-    presend_experts, presend_limit, lds_pool_ptr, batch, classes, fz_unit_i32=4,
+    presend_experts, presend_limit, lds_pool_ptr, batch, classes, fz_unit_i32=4, cached=False,
 ):
 # fmt: on
     """emit_presend's rows from `senders` workgroups, in the destinations' expert order: a lane resolves one
@@ -1790,6 +1796,10 @@ def emit_presend_ordered(
                         token_row * fx.Int32(fz_scale_n_i32) + lane * fx.Int32(4))
         # A row is stamped once its own peer stores (uncached symmetric heap) completed: the stores return in
         # order, so the later rows' and the earlier stamps stay in flight.
+        if const_expr(cached):
+            # One L2 writeback for the batch's rows.
+            fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+            comm_ops.fence_system_release()
         for k, (token_row, peers, _) in enumerate(rows):
             fx.rocdl.s_waitcnt(vmcnt=(count - 1 - k) * row_stores + k, lgkmcnt=0, expcnt=0)
             if lane == fx.Int32(0):
@@ -1886,7 +1896,7 @@ def emit_ordered_counts(*, fz_total_experts, fz_npes, addr_disp, parity, expecte
 def emit_ordered_rows(
     *, num_waves, fz_k, fz_epr, fz_mtpr, rank, fz_npes, fz_total_experts, fz_nbytes, fz_n_i32, fz_scale_n_i32,
     fz_enable_scales, addr_disp, addr_in_tok, addr_in_sc, addr_in_idx, parity, expected, lds_pool_ptr, fz_unit_i32=4,
-    par_claim=False,
+    par_claim=False, cached=False,
 ):
 # fmt: on
     """Dedup rows in the destinations' consumption order (ordered rows): every sender CTA claims, for each
@@ -2064,6 +2074,8 @@ def emit_ordered_rows(
             if has_second:
                 _store_row(entries[1], values[1])
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+            if const_expr(cached):
+                comm_ops.fence_system_release()
             if lane == fx.Int32(0):
                 _stamp_row(entries[0])
                 if has_second:
@@ -2124,6 +2136,7 @@ def emit_dispatch_payload(
     batch_rows=False, lds_pool_ptr=None, presend_experts=0, bucket_pairs=False, presend_limit=None,
     ret_merge=0,
     hoist_peer=False, fz_unit_i32=4, tile_rows=0, src_plan=None, wave_tasks=False,
+    cached=False,
 ):
 # fmt: on
     """Produce independently publishable expert payloads from a compact plan.
@@ -2430,6 +2443,8 @@ def emit_dispatch_payload(
                 if has_second:
                     _wt_store_row(tokens[1], values[1])
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+            if const_expr(cached):
+                comm_ops.fence_system_release()
             fx.barrier()
             for i in range(tid, wt_sent, fx.Int32(num_waves * 64)):
                 store_at(payload_epoch, wt_arrived, rank * fx.Int32(fz_mtpr) + send_slots[i])
@@ -2702,7 +2717,7 @@ def ret_merge_offset(model_dim, bn, num_valid_max):
 # fmt: off
 def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, BK, NW=4, SBM=None,
     a_dtype="fp8", use_nt=True, INTER_MAX=8192, has_pad=False, g2_bhoist=True, g2_ascale_pf=True,
-    recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none", p2p_cache_mod=2,
+    recv_cap=None, comb_inp_nbytes=None, g2_bf16_lds=False, p2p_quant_type="none", p2p_cache_mod=2, cached=False,
     p2p_row_nbytes=None, scale_stage_nbytes=0, a_dma_uniform=False, scale_close_sync=False,
     epi_lean=False, g2_as_lds=False, g2_fold=0, route_i8=False, u128=None, meta_batch=False, ret_merge=0,
     unit_weights=False):
@@ -2892,6 +2907,10 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
         rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
         comm_ops.fence_release(fx.rocdl.SyncScope.WorkgroupOneAs)
         fx.barrier()
+        if const_expr(cached):
+            # The CTAs of a unit's n-blocks may sit on different XCDs: each writes its own L2 back before its close.
+            if tx_i32 == fx.Int32(0):
+                comm_ops.fence_system_release()
         pf_out = None
         close_addr = addr_close_ctr + fx.Int64(m_block_idx) * fx.Int64(4)
         if const_expr(preload is not None):
@@ -3393,6 +3412,9 @@ def large_m_kernel_specs(
         g2_spec += (("g1_one_acq", 1),)
     if k1.no_chunk_release:
         g2_spec += (("disp_no_rel", 1),)
+    if k1.cached_payload:
+        assert not k1.no_chunk_release and k1.merge_release and not k2.scale_stage and not k2.ret_merge
+        g2_spec += (("p2p_cached", 1),)
     if k1.a_async_lds:
         g2_spec += (("g1_a_async", 1),)
     if k1.ascale_packed:
@@ -3645,8 +3667,12 @@ def compile_mega_moe_large_m(
             "plan_lean", "plan_tag", "plan_spread", "g1_multi_cw", "disp_bucket", "disp_presend", "disp_presend_rows", "disp_ordered", "disp_ordered_par", "disp_presend_all", "g1_ord_claim", "sched_gate", "gate_order_tokens", "disp_pmb_small", "disp_pmb_max", "g2_m_group", "g2_early", "g2_early_xcd", "g2_nt_single", "g2_a_ahead", "g2_fast_next", "g2_fresh", "g2_xcd_n",
             "g2_early_mid", "disp_early_hist", "disp_hist_groups", "disp_fast_gate", "disp_peer_hoist",
             "disp_early_clear", "disp_free_launch", "plan_early_counts", "disp_src_plan", "disp_early_presend", "disp_exact_chunks", "disp_wave_tasks", "disp_presend_order", "g2_u128",
-            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre")
+            "g1_khalf", "g1_xcd_n2", "g1_claim_pre", "g2_u128_pre", "p2p_cached")
     }
+    if const_expr(bool(_g2.get("p2p_cached", 0))):
+        _emit_kw["cached"] = True
+        # Write-back stores: a write-through policy sends every store over the link on its own.
+        _emit_kw["p2p_cache_mod"] = 0
     # g1_short_rows > 0: a GEMM1 m-tile whose row g1_short_rows is padding (an expert's tail tile) runs a
     # g1_short_rows-row tile; padding sits at the end of an expert's rows, so so does every later row.
     G1_SHORT_ROWS = int(_g2.get("g1_short_rows", 0))
@@ -3716,6 +3742,8 @@ def compile_mega_moe_large_m(
     G1_ONE_ACQ = bool(_g2.get("g1_one_acq", 0))
     # disp_no_rel: with disp_merge_rel, a payload chunk publishes its tiles after its drain without a system release.
     DISP_NO_REL = bool(_g2.get("disp_no_rel", 0))
+    # p2p_cached: peers' rows are in cached memory (Gemm1Knobs.cached_payload).
+    P2P_CACHED = bool(_g2.get("p2p_cached", 0))
     # g1_a_async: GEMM1 A copies to LDS are async LDS DMA (no false wait of the A reads on the next step's A copy).
     G1_A_ASYNC = bool(_g2.get("g1_a_async", 0))
     # g1_as_pack: GEMM1 A scales staged to LDS in K-loop order (one ds_read_b32 per row group and K-step).
@@ -4517,7 +4545,7 @@ def compile_mega_moe_large_m(
                     ep_limit = (ep_limit < fx.Int32(DISP_PRESEND)).select(fx.Int32(DISP_PRESEND), ep_limit)
                     ep_limit = (ep_limit > fx.Int32(64)).select(fx.Int32(64), ep_limit)
                     # fmt: off
-                    emit_presend(num_waves=NUM_WAVES, fz_k=fz_k, fz_epr=fz_epr, fz_mtpr=fz_mtpr, rank=i32_rank,
+                    emit_presend(cached=P2P_CACHED, num_waves=NUM_WAVES, fz_k=fz_k, fz_epr=fz_epr, fz_mtpr=fz_mtpr, rank=i32_rank,
                         fz_npes=fz_npes, fz_total_experts=fz_total_experts, fz_nbytes=fz_nbytes, fz_n_i32=fz_n_i32,
                         fz_scale_n_i32=fz_scale_n_i32, fz_enable_scales=fz_enable_scales, addr_disp=addr_disp,
                         addr_in_tok=addr_in_tok, addr_in_sc=addr_in_sc, addr_in_idx=addr_in_idx, i32_cur_tok=i32_cur_tok,
@@ -4770,7 +4798,7 @@ def compile_mega_moe_large_m(
                 fx.Int32(fz_epr), presend_limit)
         def _ordered_rows():
             # fmt: off
-            emit_ordered_rows(num_waves=NUM_WAVES, fz_k=fz_k, fz_epr=fz_epr, fz_mtpr=fz_mtpr, rank=i32_rank,
+            emit_ordered_rows(cached=P2P_CACHED, num_waves=NUM_WAVES, fz_k=fz_k, fz_epr=fz_epr, fz_mtpr=fz_mtpr, rank=i32_rank,
                 fz_npes=fz_npes, fz_total_experts=fz_total_experts, fz_nbytes=fz_nbytes, fz_n_i32=fz_n_i32,
                 fz_scale_n_i32=fz_scale_n_i32, fz_enable_scales=fz_enable_scales, addr_disp=addr_disp,
                 addr_in_tok=addr_in_tok, addr_in_sc=addr_in_sc, addr_in_idx=addr_in_idx, parity=payload_parity,
@@ -4794,7 +4822,7 @@ def compile_mega_moe_large_m(
                     i32_cur_tok=i32_cur_tok, worker=po_worker - fx.Int32(po_first), senders=po_senders,
                     payload_epoch=(payload_expected // fx.Int32(fz_npes)) * fx.Int32(2) - payload_parity,
                     presend_experts=DISP_PRESEND, presend_limit=presend_limit, lds_pool_ptr=lds.pool.ptr,
-                    batch=po_batch, classes=po_classes, fz_unit_i32=fz_unit_i32)
+                    batch=po_batch, classes=po_classes, fz_unit_i32=fz_unit_i32, cached=P2P_CACHED)
                 # fmt: on
 
         def _presend(first=None):
@@ -4811,7 +4839,7 @@ def compile_mega_moe_large_m(
 
         def _presend_base(first=None):
             # fmt: off
-            emit_presend(presend_from=first,
+            emit_presend(presend_from=first, cached=P2P_CACHED,
                 num_waves=NUM_WAVES, fz_k=fz_k, fz_epr=fz_epr, fz_mtpr=fz_mtpr, rank=i32_rank,
                 fz_npes=fz_npes, fz_total_experts=fz_total_experts, fz_nbytes=fz_nbytes, fz_n_i32=fz_n_i32,
                 fz_scale_n_i32=fz_scale_n_i32, fz_enable_scales=fz_enable_scales, addr_disp=addr_disp,
@@ -4895,7 +4923,7 @@ def compile_mega_moe_large_m(
                         _count_tag(payload_expected, payload_parity, fz_npes),
                         fz_tile_m) if DISP_SRC_PLAN else None,
                     ret_merge=RET_MERGE,
-                    hoist_peer=DISP_PEER_HOIST, fz_unit_i32=fz_unit_i32,
+                    hoist_peer=DISP_PEER_HOIST, fz_unit_i32=fz_unit_i32, cached=P2P_CACHED,
                 )
             if const_expr(DISP_ORDERED > launch_grid_x - 1 - dispatch_blocks):  # noqa: SIM102
                 if ticket >= fx.Int32(launch_grid_x - DISP_ORDERED):
@@ -6188,6 +6216,8 @@ def compile_mega_moe_large_m(
                             if c_tok < sh_rows:
                                 comm_ops.wait_i32_until_equals(
                                     _sh_word(fx.Int32(_sh_tile_done(fz_mtpr)) + c_tok // fx.Int32(SH_BM)), fx.Int32(1))
+                    if const_expr(P2P_CACHED):
+                        comm_ops.fence_system_acquire()
                 if const_expr(RET_MERGE > 0):
                     # The first RET_MERGE routes of a token to one remote rank came back as one row, in the lowest of
                     # their slots.
@@ -6581,6 +6611,14 @@ class LargeMRuntime:
         # The launches' grid: on a part with fewer CUs than a whole gfx950 the configs' counts of workgroups fit it
         # (large_m_cu_fit).
         self._g1_num_cu = torch.cuda.get_device_properties(self.dev).multi_processor_count
+        # Where peers write this rank's rows: "uncached" (MoRI's heap), or "finegrained" / "cached" (CachedPayloadHeap).
+        # "auto": finegrained on MI350P, whose ranks are linked by PCIe. The choice must be the same on every rank.
+        memory = os.environ.get("AITER_MEGA_MOE_PAYLOAD_MEMORY", "auto")
+        if memory == "auto":
+            memory = "finegrained" if "MI350P" in torch.cuda.get_device_name(self.dev) else "uncached"
+        if memory not in ("uncached", "finegrained", "cached"):
+            raise ValueError(f"AITER_MEGA_MOE_PAYLOAD_MEMORY={memory!r}")
+        self._payload_memory = memory
         # post_gemm2_rmsnorm: every config returns each route on its own row (large_m_post_norm).
         self.post_gemm2_rmsnorm = bool(post_gemm2_rmsnorm)
         self.post_gemm2_rms_zero_centered = bool(post_gemm2_rms_zero_centered)
@@ -6636,6 +6674,8 @@ class LargeMRuntime:
                 a_dtype=self._a_dtype),
             max_total_recv_tokens=self.world_size, device=self.dev.index)
         # fmt: on
+        if self._payload_memory != "uncached":
+            payload_arena, combine_input = self._cached_payload_buffers()
         self.comb_op = FlyDSLDispatchCombineIntraNodeOp(
             self.comb_cfg, gm_payload_arena=payload_arena, combine_input=combine_input
         )
@@ -6889,6 +6929,18 @@ class LargeMRuntime:
         self.bind_weights(w1, w1_scale, w2, w2_scale)
         self.select_layer_state(layer_slot)
 
+    def _cached_payload_buffers(self):
+        """(payload arena, combine input) in CachedPayloadHeap memory; this runtime does not share them."""
+        capacity = self.payload_capacity(world_size=self.world_size, model_dim=self.model_dim, inter_dim=self.inter_dim,
+            experts=self.experts, topk=self.topk, max_tok_per_rank=self.mtpr, a_dtype=self._a_dtype)
+        shapes = GroupMajorPayloadArena.tensor_specs([capacity])
+        tok, wts = FlyDSLDispatchCombineIntraNodeOp.combine_input_numel(self.comb_cfg)
+        shapes["combine_tok"] = ((tok,), torch.int16)
+        shapes["combine_wts"] = ((wts,), torch.float32)
+        heap = CachedPayloadHeap(
+            shapes, rank=self.rank, world_size=self.world_size, device=self.dev, memory=self._payload_memory)
+        return GroupMajorPayloadArena([capacity], heap=heap), (heap["combine_tok"], heap["combine_wts"])
+
     def _config_for(self, tokens: int) -> MegaMoEConfig:
         config = select_fused_config(
             tokens, self.mtpr, world_size=self.world_size, experts_per_rank=self.epr,
@@ -6899,6 +6951,8 @@ class LargeMRuntime:
             config = large_m_bf16_wire(config)
         if self.post_gemm2_rmsnorm:
             config = large_m_post_norm(config)
+        if self._payload_memory != "uncached":
+            config = large_m_cached_payload(config)
         if self._g1_num_cu != GFX950_CUS:
             config = large_m_cu_fit(
                 config, num_cu=self._g1_num_cu, world_size=self.world_size, inter_dim=self.inter_dim, mtpr=self.mtpr
