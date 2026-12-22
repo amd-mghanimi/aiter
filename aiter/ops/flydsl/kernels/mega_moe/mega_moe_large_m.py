@@ -2955,9 +2955,15 @@ def make_gemm2_unit_emitter(*, model_dim, topk, npes, max_tok, experts, BM, BN, 
                     valid = valid & (p.shrui(fx.Int32(27)) == fx.Int32(0))
                 if valid:
                     peer_ready = ptr_buf_tensor(addr_p2p_tok_ready, fx.Int64)[dest_pe]
-                    comm_ops.atomic_add_system(
-                        peer_ready + fx.Int64(dest_lid) * fx.Int64(4), fx.Int32(1)
-                    )
+                    if const_expr(cached):
+                        # One posted flag a route: a remote RMW a route is a PCIe round trip.
+                        comm_ops.store_i8_global_system_monotonic(
+                            peer_ready + fx.Int64(dest_lid * fx.Int32(topk) + s), fx.Int32(1)
+                        )
+                    else:
+                        comm_ops.atomic_add_system(
+                            peer_ready + fx.Int64(dest_lid) * fx.Int64(4), fx.Int32(1)
+                        )
         return pf_out
 
     # fmt: off
@@ -3176,6 +3182,11 @@ _AHEAD_NONE = -(1 << 30)
 # Keyed by (model_dim, inter_dim); other layouts take LARGE_M_G2_CHUNK_DEFAULT.
 LARGE_M_G2_CHUNK = {(K26_MODEL_DIM, K26_INTER_DIM): 2}
 LARGE_M_G2_CHUNK_DEFAULT = 3
+
+
+def large_m_ready_words(cached_payload, topk):
+    """i32 words of a token's arrival state: a count of its rows, or (cached_payload) a byte flag a route."""
+    return ceildiv(topk, 4) if cached_payload else 1
 
 
 def large_m_kernel_specs(
@@ -3918,6 +3929,7 @@ def compile_mega_moe_large_m(
     # tok_wait: the owner clears the per-token arrival counts before the launch gate; a Combine wave waits until
     # its token's count reaches its valid top-k slots (one per GEMM2 row closed) instead of the generation barrier.
     C_TOK_WAIT = bool(_c.get("tok_wait", False))
+    C_READY_WORDS = large_m_ready_words(P2P_CACHED, C_TOPK)
     # route_i8: the rows hold offset int8 (u8 = q + 128) instead of E4M3.
     C_ROUTE_I8 = bool(_c.get("route_i8", False))
     assert C_BLOCKWISE or not C_ROUTE_I8
@@ -4596,9 +4608,9 @@ def compile_mega_moe_large_m(
                     # Before the epoch gate: this rank's rows leave from it on, and no peer closes a GEMM2 row
                     # of this launch before it holds one.
                     ep_tok_ready = ptr_buf_tensor(c_tok_ready, fx.Int32)
-                    for _ti in range_constexpr(ceildiv(C_MTPR, TOTAL_THREADS)):
+                    for _ti in range_constexpr(ceildiv(C_MTPR * C_READY_WORDS, TOTAL_THREADS)):
                         ep_clr = tid + fx.Int32(_ti * TOTAL_THREADS)
-                        if ep_clr < c_cur_tok:
+                        if ep_clr < c_cur_tok * fx.Int32(C_READY_WORDS):
                             buf_copy_store(ep_tok_ready, ep_clr, fx.Int32(0),
                                 cache_modifier=_SC0_SC1_CACHE if DISP_FAST_GATE else 0)
                 # Epoch gate: the parity and expected words, for the CTAs that send the counts and the first rows
@@ -4646,9 +4658,9 @@ def compile_mega_moe_large_m(
             if const_expr(C_TOK_WAIT and not PLAN_EARLY_COUNTS):
                 # Before this rank's launch-ready store: no peer closes a GEMM2 row of this launch until then.
                 tok_ready_rsrc = ptr_buf_tensor(c_tok_ready, fx.Int32)
-                for _ti in range_constexpr(ceildiv(C_MTPR, TOTAL_THREADS)):
+                for _ti in range_constexpr(ceildiv(C_MTPR * C_READY_WORDS, TOTAL_THREADS)):
                     clr_tok = tid + fx.Int32(_ti * TOTAL_THREADS)
-                    if clr_tok < c_cur_tok:
+                    if clr_tok < c_cur_tok * fx.Int32(C_READY_WORDS):
                         buf_copy_store(tok_ready_rsrc, clr_tok, fx.Int32(0))
                 fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             if const_expr(not PLAN_EARLY_COUNTS):  # noqa: SIM102
@@ -6149,7 +6161,7 @@ def compile_mega_moe_large_m(
                         peer_ready = ready_table[fx.Int32(peer)]
                         comm_ops.store_i32_system(
                             peer_ready,
-                            fx.Int32(C_MTPR) + i32_rank,
+                            fx.Int32(C_MTPR * C_READY_WORDS) + i32_rank,
                             c_gen,
                         )
             fx.barrier()
@@ -6159,7 +6171,7 @@ def compile_mega_moe_large_m(
                     # before this rank's next dispatch.
                     comm_ops.wait_i32_until_equals(
                         c_tok_ready
-                        + fx.Int64(C_MTPR + source) * fx.Int64(4),
+                        + fx.Int64(C_MTPR * C_READY_WORDS + source) * fx.Int64(4),
                         c_gen,
                     )
                 comm_ops.fence_system_acquire()
@@ -6211,7 +6223,17 @@ def compile_mega_moe_large_m(
                     for c_k in range_constexpr(C_TOPK):
                         c_nvalid = c_nvalid + c_valid[c_k].select(fx.Int32(1), fx.Int32(0))
                     if c_lane == fx.Int32(0):
-                        comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
+                        if const_expr(P2P_CACHED):
+                            # A byte a route, set by its row's sender.
+                            for c_rw in range_constexpr(C_READY_WORDS):
+                                c_flags = fx.Int32(0)
+                                for c_k in range_constexpr(4 * c_rw, min(4 * c_rw + 4, C_TOPK)):
+                                    c_flags = c_flags | c_valid[c_k].select(
+                                        fx.Int32(1 << (8 * (c_k % 4))), fx.Int32(0))
+                                comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(
+                                    c_tok * fx.Int32(C_READY_WORDS) + fx.Int32(c_rw)) * fx.Int64(4), c_flags)
+                        else:
+                            comm_ops.wait_i32_until_equals(c_tok_ready + fx.Int64(c_tok) * fx.Int64(4), c_nvalid)
                         if const_expr(SH and SH_COMB_TILE):  # noqa: SIM102
                             if c_tok < sh_rows:
                                 comm_ops.wait_i32_until_equals(
@@ -7188,7 +7210,7 @@ class LargeMRuntime:
             (self.state_slots, 4), torch.int32
         )
         self._tok_ready_arena = _zeroed_sym(
-            (self.state_slots, self.mtpr + 8), torch.int32
+            (self.state_slots, self.mtpr * large_m_ready_words(self._payload_memory != "uncached", self.topk) + 8), torch.int32
         )
         torch.cuda.synchronize()
         ms.shmem_barrier_all()

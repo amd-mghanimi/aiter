@@ -603,6 +603,16 @@ def store_i32_global_system_monotonic(addr_i64, val):
     )
 
 
+def store_i8_global_system_monotonic(addr_i64, val):
+    """System-visible monotonic store to a global i8 address."""
+    fx.generic_store(
+        _to_ptr_global(addr_i64, fx.Int8, 1),
+        fx.Int8(val),
+        memory_order=fx.AtomicOrdering.Monotonic,
+        syncscope=fx.rocdl.SyncScope.OneAs,
+    )
+
+
 def store_i32_global_system_release(addr_i64, val):
     """System-visible release store to a global i32 address."""
     fx.generic_store(
